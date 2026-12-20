@@ -37,15 +37,16 @@ with st.expander("More settings"):
                           format_func=lambda v: "Clean" if v == "clean" else "Full")
     view = m3.selectbox("Chart", ["interactive", "static"],
                         format_func=lambda v: "Interactive" if v == "interactive" else "Static")
-    n1, n2, n3 = st.columns(3)
+    n1, n2, n3, n4 = st.columns(4)
     refresh = n1.selectbox("Auto-refresh", [0, 30, 60, 120],
                            format_func=lambda v: "Off" if v == 0 else f"{v} s")
-    capital = n2.number_input("Capital (Rs)", 1000, 100000000, 100000, step=10000)
-    risk = n3.selectbox("Risk per trade (%)", [0.5, 1.0, 2.0], index=1)
+    horizon = n2.selectbox("Forecast bars ahead", [10, 20, 50, 100], index=1)
+    capital = n3.number_input("Capital (Rs)", 1000, 100000000, 100000, step=10000)
+    risk = n4.selectbox("Risk per trade (%)", [0.5, 1.0, 2.0], index=1)
 
 q = {"symbol": [symbol], "interval": [interval], "period": [period], "bars": [str(bars)],
      "detail": [detail], "view": [view], "refresh": [str(refresh)],
-     "capital": [str(capital)], "risk": [str(risk)]}
+     "horizon": [str(horizon)], "capital": [str(capital)], "risk": [str(risk)]}
 p = A.parse_params(q)
 
 

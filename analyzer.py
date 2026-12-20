@@ -420,6 +420,8 @@ def build_chart(df, sh, sl, obs, fvgs, events, liq_up, liq_dn, plan, interval,
     init = [str(wstart)[:19], str(x1 + pad)[:19]]
     fig.update_xaxes(rangebreaks=rb, rangeslider_visible=False, showgrid=False, range=init)
     fig.update_yaxes(gridcolor="rgba(255,255,255,0.06)", fixedrange=True)  # y is auto-fitted by the page script
+    span_w = max(win.High.max() - win.Low.min(), price * 0.001)
+    fig.update_yaxes(range=[win.Low.min() - 0.08 * span_w, win.High.max() + 0.08 * span_w], row=1, col=1)
     try:  # limit panning to the data (needs a recent plotly; ignored otherwise)
         fig.update_xaxes(minallowed=str(df.index[0] - pad)[:19], maxallowed=str(x1 + pad * 3)[:19])
     except Exception:
@@ -429,6 +431,179 @@ def build_chart(df, sh, sl, obs, fvgs, events, liq_up, liq_dn, plan, interval,
                       hovermode="x", xaxis_rangeslider_visible=False,
                       legend=dict(orientation="h", y=1.04, x=0, font=dict(size=11)))
     return fig, init
+
+
+
+# ------------------------------------------------------------- forecasting
+def horizon_text(interval, h):
+    mins = {"1m": 1, "5m": 5, "15m": 15, "30m": 30, "1h": 60}
+    if interval in mins:
+        tot = h * mins[interval]
+        return (f"about {tot / 375:.1f} trading days" if tot >= 375 else f"about {tot / 60:.1f} trading hours")
+    return f"{h} trading days" if interval == "1d" else f"{h} weeks"
+
+
+def _first_hit(paths, level, up):
+    cond = (paths >= level) if up else (paths <= level)
+    return np.where(cond.any(axis=1), cond.argmax(axis=1), 10 ** 9)
+
+
+def monte_carlo(df, plan, liq_up, liq_dn, horizon, n=4000, seed=7):
+    """Bootstrap simulation of future closes (zero drift, volatility from recent bars)."""
+    close = df.Close.values
+    r = np.diff(np.log(close))[-1500:]
+    r = r[np.isfinite(r)]
+    r = r - r.mean()
+    sig_all = r.std() or 1e-9
+    sig_recent = r[-20:].std() if len(r) >= 20 else sig_all
+    scale = float(np.clip(0.5 * (1 + sig_recent / sig_all), 0.6, 1.6))
+    rng = np.random.default_rng(seed)
+    paths = close[-1] * np.exp(np.cumsum(r[rng.integers(0, len(r), size=(n, horizon))] * scale, axis=1))
+    long = plan["side"] == "LONG"
+    sl_i = _first_hit(paths, plan["sl"], not long)
+    out = {"paths": paths, "price": close[-1], "scale": scale,
+           "pct": np.percentile(paths, [5, 25, 50, 75, 95], axis=0)}
+    for key in ("t1", "t2"):
+        ti = _first_hit(paths, plan[key], long)
+        out[key] = float(np.mean(ti < sl_i))
+    ti1 = _first_hit(paths, plan["t1"], long)
+    out["sl_first"] = float(np.mean((sl_i <= ti1) & (sl_i < 10 ** 9)))
+    out["neither"] = float(np.mean((sl_i >= 10 ** 9) & (ti1 >= 10 ** 9)))
+    out["bsl"] = (liq_up[0], float(np.mean(paths.max(axis=1) >= liq_up[0]))) if liq_up else None
+    out["ssl"] = (liq_dn[-1], float(np.mean(paths.min(axis=1) <= liq_dn[-1]))) if liq_dn else None
+    return out
+
+
+def analog_stats(df, plan, horizon):
+    """What happened after past bars with a similar setup on this same chart."""
+    n = len(df)
+    if n < horizon + 80:
+        return None
+    close, hi, lo, atrv = df.Close.values, df.High.values, df.Low.values, df.ATR.values
+    feats = np.column_stack([(df.Close > df.SMA50).values.astype(int), (df.MACD_H > 0).values.astype(int),
+                             np.digitize(df.RSI.values, [40, 60]), (df.EMA9 > df.EMA21).values.astype(int)])
+    names = ["price vs SMA50", "MACD side", "RSI zone", "EMA9 vs EMA21"]
+    valid = (~df.SMA50.isna() & ~df.ATR.isna() & ~df.RSI.isna()).values[:n - horizon]
+    last = feats[-1]
+    for k in (4, 3, 2, 1):
+        m = valid.copy()
+        for j in range(k):
+            m &= feats[:n - horizon, j] == last[j]
+        if m.sum() >= 30:
+            break
+    idxs = np.where(m)[0]
+    if len(idxs) == 0:
+        return None
+    fwd = close[idxs + horizon] / close[idxs] - 1
+    allv = np.where(valid)[0]
+    base_up = float(np.mean(close[allv + horizon] > close[allv])) if len(allv) else float("nan")
+    long = plan["side"] == "LONG"
+    risk_atr = plan["risk"] / df.ATR.iloc[-1] if df.ATR.iloc[-1] > 0 else 1.0
+    t1c = t2c = slc = 0
+    for i in idxs:
+        R, e = risk_atr * atrv[i], close[i]
+        hw, lw = hi[i + 1:i + 1 + horizon], lo[i + 1:i + 1 + horizon]
+        up_lvl = lambda x: np.where((hw >= x).any(), (hw >= x).argmax(), 10 ** 9)
+        dn_lvl = lambda x: np.where((lw <= x).any(), (lw <= x).argmax(), 10 ** 9)
+        if long:
+            t1, t2, sl = up_lvl(e + 1.5 * R), up_lvl(e + 2.5 * R), dn_lvl(e - R)
+        else:
+            t1, t2, sl = dn_lvl(e - 1.5 * R), dn_lvl(e - 2.5 * R), up_lvl(e + R)
+        t1c += t1 < sl
+        t2c += t2 < sl
+        slc += (sl <= t1) and (sl < 10 ** 9)
+    c = len(idxs)
+    return {"n": c, "used": names[:k], "up": float(np.mean(fwd > 0)), "med": float(np.median(fwd)),
+            "p10": float(np.percentile(fwd, 10)), "p90": float(np.percentile(fwd, 90)),
+            "base_up": base_up, "t1": t1c / c, "t2": t2c / c, "sl": slc / c}
+
+
+def outlook(an):
+    if an is None or an["n"] < 30:
+        return "No clear edge", "Low", "Too few similar past setups on this chart to lean either way."
+    edge = an["up"] - 0.5
+    if edge >= 0.10: lab = "Bullish lean"
+    elif edge >= 0.04: lab = "Slight bullish lean"
+    elif edge > -0.04: lab = "No clear edge (about 50/50)"
+    elif edge > -0.10: lab = "Slight bearish lean"
+    else: lab = "Bearish lean"
+    conf = "Medium" if abs(edge) >= 0.04 and an["n"] >= 60 else "Low"
+    return lab, conf, f"Based on {an['n']} similar past setups (overlapping windows, so the true sample is smaller)."
+
+
+def forecast_fig(plan, mc, H):
+    pct = np.hstack([np.full((5, 1), mc["price"]), mc["pct"]])
+    x = list(range(H + 1))
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(x=x, y=pct[4], line=dict(width=0), showlegend=False, hoverinfo="skip"))
+    fig.add_trace(go.Scatter(x=x, y=pct[0], fill="tonexty", fillcolor="rgba(59,130,246,0.15)",
+                             line=dict(width=0), name="90% range"))
+    fig.add_trace(go.Scatter(x=x, y=pct[3], line=dict(width=0), showlegend=False, hoverinfo="skip"))
+    fig.add_trace(go.Scatter(x=x, y=pct[1], fill="tonexty", fillcolor="rgba(59,130,246,0.30)",
+                             line=dict(width=0), name="50% range"))
+    fig.add_trace(go.Scatter(x=x, y=pct[2], line=dict(color="#e5e7eb", width=2), name="Median"))
+    lo_b, hi_b = pct[0].min() * 0.997, pct[4].max() * 1.003
+    for key, col, name in (("sl", "#ef4444", "SL"), ("t1", "#22c55e", "T1"), ("t2", "#16a34a", "T2")):
+        if lo_b <= plan[key] <= hi_b:
+            fig.add_hline(y=plan[key], line=dict(color=col, dash="dash", width=1.2),
+                          annotation_text=f"{name} {plan[key]:,.0f}", annotation_position="top left",
+                          annotation_font=dict(size=11, color=col))
+    fig.update_layout(template="plotly_dark", height=340, margin=dict(l=8, r=8, t=24, b=30),
+                      xaxis_title="bars ahead", legend=dict(orientation="h", y=1.1, x=0),
+                      yaxis=dict(range=[lo_b, hi_b]))
+    return fig
+
+
+def forecast_section(p, df, plan, liq_up, liq_dn):
+    H = p["horizon"]
+    mc = monte_carlo(df, plan, liq_up, liq_dn, H)
+    an = analog_stats(df, plan, H)
+    lab, conf, why = outlook(an)
+    pr, pc = mc["price"], mc["pct"][:, -1]
+    chg = lambda v: f"{(v / pr - 1) * 100:+.2f}%"
+    pct_ = lambda v: f"{v * 100:.0f}%"
+    side = plan["side"]
+    ht = horizon_text(p["interval"], H)
+    r1 = [["Likely range (middle 50% of outcomes)", f"{fmt(pc[1])} to {fmt(pc[3])}", f"{chg(pc[1])} to {chg(pc[3])}"],
+          ["Wide range (90% of outcomes)", f"{fmt(pc[0])} to {fmt(pc[4])}", f"{chg(pc[0])} to {chg(pc[4])}"],
+          ["Median outcome", fmt(pc[2]), chg(pc[2])]]
+    r2 = [[f"Target 1 ({fmt(plan['t1'])}) reached before stop", pct_(mc["t1"])],
+          [f"Target 2 ({fmt(plan['t2'])}) reached before stop", pct_(mc["t2"])],
+          [f"Stop-loss ({fmt(plan['sl'])}) hit first", pct_(mc["sl_first"])],
+          ["Neither reached within the forecast window", pct_(mc["neither"])]]
+    if mc["bsl"]: r2.append([f"Touches buy-side liquidity {fmt(mc['bsl'][0])}", pct_(mc["bsl"][1])])
+    if mc["ssl"]: r2.append([f"Touches sell-side liquidity {fmt(mc['ssl'][0])}", pct_(mc["ssl"][1])])
+    if an:
+        r3 = [["Similar setups found", f"{an['n']} (matched on: {', '.join(an['used'])})"],
+              ["Closed higher after the window", f"{pct_(an['up'])}  (all bars on this chart: {pct_(an['base_up'])})"],
+              ["Typical change (median)", f"{an['med'] * 100:+.2f}%"],
+              ["Spread (10th to 90th percentile)", f"{an['p10'] * 100:+.2f}% to {an['p90'] * 100:+.2f}%"],
+              [f"Past {side} plan: Target 1 before stop", pct_(an['t1'])],
+              [f"Past {side} plan: Target 2 before stop", pct_(an['t2'])],
+              [f"Past {side} plan: stop hit first", pct_(an['sl'])]]
+        hist = table(r3, ["Historical look-alike setups", "Result"])
+    else:
+        hist = "<div>Not enough history for look-alike analysis. Choose a longer period.</div>"
+    warn = ""
+    if (("Bullish" in lab and side == "SHORT") or ("Bearish" in lab and side == "LONG")):
+        warn = (f"<div style='color:#fbbf24'><b>Note:</b> the look-alike outlook ({lab.lower()}) points the opposite way "
+                f"to the {side} swing plan. Treat the plan with extra caution.</div>")
+    fig = forecast_fig(plan, mc, H)
+    fan = fig.to_html(full_html=False, include_plotlyjs="cdn", div_id="fan",
+                      config={"displayModeBar": False, "staticPlot": True})
+    return f"""<h2>Forecast and probabilities</h2>
+<div>Window: next <b>{H}</b> {p['interval']} bars ({ht}). Plan tested: <b>{side}</b>.</div>
+<div class="big">Outlook: <b>{lab}</b> &nbsp; Confidence: <b>{conf}</b></div>
+<div>{why}</div>
+{warn}
+{fan}
+{table(r1, ['Simulated price range', 'Price', 'Change'])}
+{table(r2, ['Simulated chance (4,000 random paths)', 'Probability'])}
+{hist}
+<div><i>How to read this: the simulation shows how far price could plausibly move, using recent volatility and no assumed trend,
+so it does not know the direction. The look-alike table shows what actually followed similar setups on this chart.
+A {side} plan with a 1.5 to 1 reward-to-risk ratio needs to reach Target 1 before the stop about 40% of the time just to break even.
+These are estimates from past behaviour, not predictions or advice. News and gaps can break any pattern.</i></div>"""
 
 
 # ----------------------------------------------------------- page + controls
@@ -479,6 +654,7 @@ def parse_params(q):
     return dict(symbol=symbol, interval=interval, period=period,
                 bars=num("bars", 150, 20, 2000, int), detail=g("detail", "clean"),
                 view=g("view", "interactive"), refresh=num("refresh", 0, 0, 600, int),
+                horizon=num("horizon", 20, 5, 200, int),
                 capital=num("capital", 100000, 1000, 100000000, int),
                 risk=num("risk", 1.0, 0.1, 5.0, float))
 
@@ -569,7 +745,7 @@ CHART_JS = r"""
  gd.on&&gd.on('plotly_relayout',function(e){
   if(busy||!e){return;}
   for(var k in e){if(k.indexOf('xaxis')===0){fit();return;}}});
- setTimeout(fit,150);setTimeout(fit,900);
+ var tries=0;(function again(){if(gd._fullLayout){fit();}if(++tries<6){setTimeout(again,500);}})();
 })();
 """
 
@@ -584,7 +760,7 @@ def sel(name, choices, cur, auto=True):
 
 
 def controls(p):
-    base = {k: p[k] for k in ("symbol", "interval", "period", "bars", "detail", "view", "refresh", "capital", "risk")}
+    base = {k: p[k] for k in ("symbol", "interval", "period", "bars", "detail", "view", "refresh", "horizon", "capital", "risk")}
 
     def link(**ch):
         d = dict(base); d.update(ch)
@@ -609,6 +785,7 @@ def controls(p):
 <label>Detail{sel('detail', [('clean', 'Clean'), ('full', 'Full')], p['detail'])}</label>
 <label>Chart{sel('view', [('interactive', 'Interactive'), ('static', 'Static (easy scroll)')], p['view'])}</label>
 <label>Auto-refresh{sel('refresh', [(0, 'Off'), (30, '30 s'), (60, '1 min'), (120, '2 min')], p['refresh'])}</label>
+<label>Forecast bars{sel('horizon', [10, 20, 50, 100], p['horizon'])}</label>
 <label>Capital Rs<input name="capital" value="{p['capital']}" size="8"></label>
 <label>Risk %{sel('risk', [0.5, 1.0, 2.0], p['risk'])}</label>
 <button type="submit">Update</button></form>"""
@@ -686,6 +863,10 @@ def build_parts(p, swing_n=5):
                 ["ATR (14)", fmt(r.ATR)],
                 ["Relative volume", f"{r.RVOL:.2f}x" if has_vol else "n/a (index has no volume)"]]
     bias_txt = "Bullish" if bias > 1 else "Bearish" if bias < -1 else "Neutral"
+    try:
+        forecast_html = forecast_section(p, df, plan, liq_up, liq_dn)
+    except Exception as e:
+        forecast_html = f"<h2>Forecast</h2><div>Could not compute the forecast: {_html.escape(str(e))}</div>"
     top = f"""<div class="big"><b>{_html.escape(p['symbol'])}</b> {price:,.2f} ({chg:+.2f}%) | RSI {r.RSI:.0f} | Bias {bias:+d} ({bias_txt})</div>
 <div>Last bar: {df.index[-1]} | {p['interval']} candles, {p['period']} ({len(df)} bars loaded) | Yahoo data may be ~15 min delayed | Generated {time.strftime('%H:%M:%S')}</div>"""
     rest = f"""<h2>Swing plan: {plan['side']}</h2>{table(plan_rows, ['Level', 'Price'])}
@@ -693,6 +874,7 @@ def build_parts(p, swing_n=5):
 <h2>Reversal scores (heuristic, not a calibrated probability)</h2>
 <div>Bullish: <b>{bull_p:.0f}/100</b> &nbsp; Bearish: <b>{bear_p:.0f}/100</b></div>
 <ul>{''.join('<li>🟢 ' + n + '</li>' for n in nb)}{''.join('<li>🔴 ' + n + '</li>' for n in nr)}</ul>
+{forecast_html}
 <h2>Smart money</h2>
 <div>Structure: <b>{struct['trend']}</b> | Latest event: <b>{struct['event']}</b></div>
 <h3>Recent BOS / CHoCH</h3>{table(ev_rows, ['Event', 'Level', 'Broken at']) if ev_rows else '<div>None found.</div>'}
@@ -702,7 +884,7 @@ def build_parts(p, swing_n=5):
 <div>Equal highs: {', '.join(fmt(x) for x in eqh) or '-'} | Equal lows: {', '.join(fmt(x) for x in eql) or '-'}</div>
 <h2>Indicators</h2>{table(ind_rows, ['Indicator', 'Value'])}"""
     return dict(top=top, chart=tools + chart, rest=rest,
-                chart_h=(900 if has_vol else 820) + 110, rest_rows=len(zones) + len(ev_rows))
+                chart_h=(900 if has_vol else 820) + 110, rest_rows=len(zones) + len(ev_rows) + 16)
 
 
 def render(p, swing_n=5):
