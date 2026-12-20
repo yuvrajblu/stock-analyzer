@@ -1,0 +1,788 @@
+"""
+Indian Stock Analyzer - RSI, MACD, MAs, Volume, Smart Money Concepts,
+Liquidity Zones, Swing Stop-loss/Targets, Reversal Probability.
+
+Pydroid 3 version (no Streamlit, no yfinance). Run this file; it writes report.html
+and opens it in your browser.
+
+Educational tool only - not investment advice.
+"""
+import os, time, webbrowser
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
+import json
+import html as _html
+from urllib.parse import urlparse, parse_qs, urlencode
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import urllib.request
+
+
+# ------------------------------------------------------------------ data
+INTERVAL_PERIODS = {
+    "1m": ["1d", "5d", "7d"],
+    "5m": ["5d", "1mo", "60d"],
+    "15m": ["5d", "1mo", "60d"],
+    "1h": ["1mo", "3mo", "6mo"],
+    "1d": ["6mo", "1y", "2y", "5y"],
+}
+
+
+def parse_chart(js) -> pd.DataFrame:
+    res = js["chart"]["result"][0]
+    q = res["indicators"]["quote"][0]
+    idx = pd.to_datetime(res["timestamp"], unit="s", utc=True).tz_convert("Asia/Kolkata").tz_localize(None)
+    df = pd.DataFrame({"Open": q["open"], "High": q["high"], "Low": q["low"],
+                       "Close": q["close"], "Volume": q["volume"]}, index=idx)
+    df = df.dropna()
+    return df[~df.index.duplicated(keep="last")]
+
+
+FALLBACK_RANGE = {"7d": "5d", "60d": "1mo"}
+LAST_ERR = ""
+
+
+def load(symbol: str, interval: str, period: str) -> pd.DataFrame:
+    """Download candles straight from Yahoo's chart endpoint (no yfinance needed)."""
+    global LAST_ERR
+    sym = urllib.request.quote(symbol)
+    last_err = None
+    for rng in dict.fromkeys([period, FALLBACK_RANGE.get(period, period)]):
+        for host in ("query1", "query2"):
+            url = (f"https://{host}.finance.yahoo.com/v8/finance/chart/{sym}"
+                   f"?interval={interval}&range={rng}")
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            try:
+                with urllib.request.urlopen(req, timeout=25) as r:
+                    return parse_chart(json.loads(r.read().decode()))
+            except Exception as e:
+                last_err = e
+    LAST_ERR = str(last_err)
+    print("Download failed:", last_err)
+    return pd.DataFrame()
+
+
+# ------------------------------------------------------------ indicators
+def rsi(close, n=14):
+    d = close.diff()
+    up = d.clip(lower=0).ewm(alpha=1 / n, adjust=False).mean()
+    dn = (-d.clip(upper=0)).ewm(alpha=1 / n, adjust=False).mean()
+    return 100 - 100 / (1 + up / dn.replace(0, np.nan))
+
+
+def atr(df, n=14):
+    pc = df.Close.shift()
+    tr = pd.concat([df.High - df.Low, (df.High - pc).abs(),
+                    (df.Low - pc).abs()], axis=1).max(axis=1)
+    return tr.ewm(alpha=1 / n, adjust=False).mean()
+
+
+def add_indicators(df):
+    df = df.copy()
+    for n in (20, 50, 200):
+        df[f"SMA{n}"] = df.Close.rolling(n).mean()
+    df["EMA9"] = df.Close.ewm(span=9, adjust=False).mean()
+    df["EMA21"] = df.Close.ewm(span=21, adjust=False).mean()
+    df["RSI"] = rsi(df.Close)
+    ema12 = df.Close.ewm(span=12, adjust=False).mean()
+    ema26 = df.Close.ewm(span=26, adjust=False).mean()
+    df["MACD"] = ema12 - ema26
+    df["MACD_SIG"] = df.MACD.ewm(span=9, adjust=False).mean()
+    df["MACD_H"] = df.MACD - df.MACD_SIG
+    df["ATR"] = atr(df)
+    df["VOL_AVG"] = df.Volume.rolling(20).mean()
+    df["RVOL"] = df.Volume / df.VOL_AVG
+    return df
+
+
+# --------------------------------------------------- smart money concepts
+def swing_points(df, n=5):
+    """Confirmed swing highs/lows (n bars each side)."""
+    win = 2 * n + 1
+    sh = df.High[df.High == df.High.rolling(win, center=True).max()]
+    sl = df.Low[df.Low == df.Low.rolling(win, center=True).min()]
+    return sh, sl
+
+
+def market_structure(df, sh, sl):
+    """Trend from last two swings + latest BOS / CHoCH."""
+    out = {"trend": "Range", "event": "None"}
+    if len(sh) < 2 or len(sl) < 2:
+        return out
+    hh = sh.iloc[-1] > sh.iloc[-2]
+    hl = sl.iloc[-1] > sl.iloc[-2]
+    lh = sh.iloc[-1] < sh.iloc[-2]
+    ll = sl.iloc[-1] < sl.iloc[-2]
+    if hh and hl:
+        out["trend"] = "Bullish (HH-HL)"
+    elif lh and ll:
+        out["trend"] = "Bearish (LH-LL)"
+    close = df.Close.iloc[-1]
+    if close > sh.iloc[-1]:
+        out["event"] = "Bullish BOS" if out["trend"].startswith("Bull") else "Bullish CHoCH"
+    elif close < sl.iloc[-1]:
+        out["event"] = "Bearish BOS" if out["trend"].startswith("Bear") else "Bearish CHoCH"
+    return out
+
+
+def order_blocks(df, k=1.5, keep=3):
+    """Last opposite candle before an impulsive (> k*ATR) move, if unmitigated."""
+    bull, bear = [], []
+    a = df.ATR.values
+    o, c, h, l = df.Open.values, df.Close.values, df.High.values, df.Low.values
+    for i in range(2, len(df) - 1):
+        if np.isnan(a[i]):
+            continue
+        rng = h[i] - l[i]
+        if rng < k * a[i]:
+            continue
+        if c[i] > o[i] and c[i - 1] < o[i - 1]:      # bullish impulse
+            lo, hi = l[i - 1], h[i - 1]
+            if (df.Close.values[i + 1:] > lo).all():  # not closed below
+                bull.append((df.index[i - 1], lo, hi))
+        elif c[i] < o[i] and c[i - 1] > o[i - 1]:    # bearish impulse
+            lo, hi = l[i - 1], h[i - 1]
+            if (df.Close.values[i + 1:] < hi).all():
+                bear.append((df.index[i - 1], lo, hi))
+    return bull[-keep:], bear[-keep:]
+
+
+def fair_value_gaps(df, keep=3):
+    bull, bear = [], []
+    h, l = df.High.values, df.Low.values
+    for i in range(2, len(df)):
+        if l[i] > h[i - 2]:                           # bullish FVG
+            zone = (df.index[i - 1], h[i - 2], l[i])
+            if i + 1 >= len(df) or l[i + 1:].min() > h[i - 2]:
+                bull.append(zone)
+        elif h[i] < l[i - 2]:                         # bearish FVG
+            zone = (df.index[i - 1], h[i], l[i - 2])
+            if i + 1 >= len(df) or h[i + 1:].max() < l[i - 2]:
+                bear.append(zone)
+    return bull[-keep:], bear[-keep:]
+
+
+def liquidity_levels(sh, sl, price, tol=0.0015, look=12):
+    """Equal highs/lows clusters (stop pools) + last swing extremes."""
+    def clusters(s):
+        vals = s.iloc[-look:].values
+        found = []
+        for i in range(len(vals)):
+            grp = [v for v in vals if abs(v - vals[i]) / vals[i] <= tol]
+            if len(grp) >= 2:
+                lvl = float(np.mean(grp))
+                if not any(abs(lvl - f) / f <= tol for f in found):
+                    found.append(lvl)
+        return found
+    eqh, eql = clusters(sh), clusters(sl)
+    buy_side = sorted({*eqh, *(sh.iloc[-3:].tolist())})    # above = shorts' stops
+    sell_side = sorted({*eql, *(sl.iloc[-3:].tolist())})   # below = longs' stops
+    return ([x for x in buy_side if x > price],
+            [x for x in sell_side if x < price], eqh, eql)
+
+
+# ------------------------------------------------------- reversal scoring
+def reversal_probability(df, sh, sl):
+    """Heuristic 0-100 score per direction. NOT a statistical probability."""
+    r = df.iloc[-1]
+    bear, bull = 0, 0
+    notes_bear, notes_bull = [], []
+
+    # 1) RSI extremes
+    if r.RSI >= 70:
+        pts = min(25, (r.RSI - 70) * 2.5 + 15); bear += pts; notes_bear.append(f"RSI overbought ({r.RSI:.0f})")
+    if r.RSI <= 30:
+        pts = min(25, (30 - r.RSI) * 2.5 + 15); bull += pts; notes_bull.append(f"RSI oversold ({r.RSI:.0f})")
+
+    # 2) MACD momentum fading
+    h = df.MACD_H.iloc[-3:].values
+    if len(h) == 3:
+        if h[-1] > 0 and h[-1] < h[-2] < h[-3]:
+            bear += 15; notes_bear.append("MACD histogram shrinking")
+        if h[-1] < 0 and h[-1] > h[-2] > h[-3]:
+            bull += 15; notes_bull.append("MACD histogram recovering")
+        if df.MACD.iloc[-2] > df.MACD_SIG.iloc[-2] and r.MACD < r.MACD_SIG:
+            bear += 10; notes_bear.append("MACD bearish cross")
+        if df.MACD.iloc[-2] < df.MACD_SIG.iloc[-2] and r.MACD > r.MACD_SIG:
+            bull += 10; notes_bull.append("MACD bullish cross")
+
+    # 3) RSI divergence on last two swings
+    if len(sh) >= 2:
+        i1, i2 = sh.index[-2], sh.index[-1]
+        if sh.iloc[-1] > sh.iloc[-2] and df.RSI[i2] < df.RSI[i1]:
+            bear += 20; notes_bear.append("Bearish RSI divergence")
+    if len(sl) >= 2:
+        i1, i2 = sl.index[-2], sl.index[-1]
+        if sl.iloc[-1] < sl.iloc[-2] and df.RSI[i2] > df.RSI[i1]:
+            bull += 20; notes_bull.append("Bullish RSI divergence")
+
+    # 4) Liquidity sweep in the last 3 bars (wick beyond swing, close back inside)
+    last3 = df.iloc[-3:]
+    if len(sh) and ((last3.High > sh.iloc[-1]) & (last3.Close < sh.iloc[-1])).any() \
+            and sh.index[-1] < last3.index[0]:
+        bear += 25; notes_bear.append("Buy-side liquidity sweep")
+    if len(sl) and ((last3.Low < sl.iloc[-1]) & (last3.Close > sl.iloc[-1])).any() \
+            and sl.index[-1] < last3.index[0]:
+        bull += 25; notes_bull.append("Sell-side liquidity sweep")
+
+    # 5) Rejection wick on high volume
+    body = abs(r.Close - r.Open)
+    up_w = r.High - max(r.Close, r.Open)
+    lo_w = min(r.Close, r.Open) - r.Low
+    if r.RVOL >= 1.5:
+        if up_w > 2 * max(body, 1e-9):
+            bear += 15; notes_bear.append(f"Upper rejection wick, RVOL {r.RVOL:.1f}x")
+        if lo_w > 2 * max(body, 1e-9):
+            bull += 15; notes_bull.append(f"Lower rejection wick, RVOL {r.RVOL:.1f}x")
+
+    return min(bull, 100), min(bear, 100), notes_bull, notes_bear
+
+
+# ---------------------------------------------------- swing trade planner
+def trade_plan(df, sh, sl, liq_up, liq_dn, bias_long):
+    r = df.iloc[-1]
+    price, a = r.Close, r.ATR
+    if bias_long:
+        base = sl[sl < price]
+        struct = base.iloc[-1] - 0.25 * a if len(base) else price - 1.5 * a
+        sl_price = min(struct, price - 1.0 * a)
+        sl_price = max(sl_price, price - 3 * a)
+        risk = price - sl_price
+        t1, t2, t3 = price + 1.5 * risk, price + 2.5 * risk, price + 3.5 * risk
+        liq_t = liq_up[0] if liq_up else None
+    else:
+        base = sh[sh > price]
+        struct = base.iloc[-1] + 0.25 * a if len(base) else price + 1.5 * a
+        sl_price = max(struct, price + 1.0 * a)
+        sl_price = min(sl_price, price + 3 * a)
+        risk = sl_price - price
+        t1, t2, t3 = price - 1.5 * risk, price - 2.5 * risk, price - 3.5 * risk
+        liq_t = liq_dn[-1] if liq_dn else None
+    return dict(side="LONG" if bias_long else "SHORT", entry=price, sl=sl_price,
+                risk=risk, t1=t1, t2=t2, t3=t3, liq_target=liq_t)
+
+
+def bias_score(df, struct):
+    r = df.iloc[-1]
+    s = 0
+    s += 1 if r.Close > r.SMA50 else -1 if not np.isnan(r.SMA50) else 0
+    s += 1 if r.Close > r.SMA200 else -1 if not np.isnan(r.SMA200) else 0
+    s += 1 if r.EMA9 > r.EMA21 else -1
+    s += 1 if r.MACD_H > 0 else -1
+    s += 1 if r.RSI > 50 else -1
+    if struct["trend"].startswith("Bull"): s += 2
+    if struct["trend"].startswith("Bear"): s -= 2
+    return s
+
+
+# ------------------------------------------------------------------ chart
+def merge_levels(levels, tol=0.001):
+    out = []
+    for lv in sorted(levels):
+        if out and abs(lv - out[-1]) / out[-1] <= tol:
+            out[-1] = (out[-1] + lv) / 2
+        else:
+            out.append(lv)
+    return out
+
+
+def structure_events(df, sh, sl, n):
+    """BOS / CHoCH events: (swing_time, level, break_time, kind, direction)."""
+    idx = df.index
+    pos_h = {idx.get_loc(t): v for t, v in sh.items()}
+    pos_l = {idx.get_loc(t): v for t, v in sl.items()}
+    close = df.Close.values
+    trend, last_h, last_l, events = None, None, None, []
+    for i in range(len(df)):
+        p = i - n                      # a swing is only known n bars later
+        if p >= 0:
+            if p in pos_h: last_h = (p, pos_h[p])
+            if p in pos_l: last_l = (p, pos_l[p])
+        if last_h is not None and close[i] > last_h[1]:
+            if trend is not None:
+                events.append((idx[last_h[0]], last_h[1], idx[i], "CHoCH" if trend == "bear" else "BOS", "bull"))
+            trend, last_h = "bull", None
+        elif last_l is not None and close[i] < last_l[1]:
+            if trend is not None:
+                events.append((idx[last_l[0]], last_l[1], idx[i], "CHoCH" if trend == "bull" else "BOS", "bear"))
+            trend, last_l = "bear", None
+    return events
+
+
+def build_chart(df, sh, sl, obs, fvgs, events, liq_up, liq_dn, plan, interval,
+                bars=150, clean=True, interactive=True):
+    """df = ALL bars (so you can zoom out / pan back); the first view shows the last `bars`."""
+    intraday = interval not in ("1d", "1wk")
+    wi = max(0, len(df) - bars)
+    wstart, x1 = df.index[wi], df.index[-1]
+    win = df.iloc[wi:]
+    price = df.Close.iloc[-1]
+    lo_v, hi_v = win.Low.min() * 0.99, win.High.max() * 1.01
+    has_vol = df.Volume.sum() > 0
+    rows = 4 if has_vol else 3
+    heights = [0.56, 0.12, 0.16, 0.16] if has_vol else [0.64, 0.18, 0.18]
+    r_rsi, r_macd = (3, 4) if has_vol else (2, 3)
+    fig = make_subplots(rows=rows, cols=1, shared_xaxes=True,
+                        row_heights=heights, vertical_spacing=0.03)
+
+    fig.add_trace(go.Candlestick(x=df.index, open=df.Open, high=df.High, low=df.Low,
+                                 close=df.Close, name="Price", showlegend=False), row=1, col=1)
+    mas = [("SMA20", "#f59e0b"), ("SMA50", "#3b82f6")] + ([] if clean else [("SMA200", "#a855f7")])
+    for col, color in mas:
+        fig.add_trace(go.Scatter(x=df.index, y=df[col], name=col,
+                                 line=dict(width=1.6, color=color)), row=1, col=1)
+
+    def tag(x, y, text, color, ay):
+        fig.add_annotation(x=x, y=y, text=text, showarrow=True, arrowhead=2, arrowwidth=1,
+                           arrowcolor=color, ax=0, ay=ay, font=dict(size=11, color=color),
+                           bgcolor="rgba(0,0,0,0.7)", bordercolor=color, borderwidth=1,
+                           borderpad=2, row=1, col=1)
+
+    def pick(zs, n):
+        zs = [z for z in zs if z[2] >= win.Low.min() * 0.995 and z[1] <= win.High.max() * 1.005
+              and abs((z[1] + z[2]) / 2 - price) / price <= (0.03 if clean else 0.06)]
+        zs.sort(key=lambda z: abs((z[1] + z[2]) / 2 - price))
+        return zs[:n]
+
+    n_ob, n_fvg = (1, 1) if clean else (3, 3)
+    for zs, fill, label, col, ay in (
+            (pick(obs[0], n_ob), "rgba(34,197,94,.25)", "Demand OB", "#4ade80", 45),
+            (pick(obs[1], n_ob), "rgba(239,68,68,.25)", "Supply OB", "#f87171", -45),
+            (pick(fvgs[0], n_fvg), "rgba(56,189,248,.20)", "Bull FVG", "#38bdf8", 75),
+            (pick(fvgs[1], n_fvg), "rgba(251,146,60,.20)", "Bear FVG", "#fb923c", -75)):
+        for t, lo, hi in zs:
+            fig.add_shape(type="rect", x0=t, x1=x1, y0=lo, y1=hi, fillcolor=fill,
+                          line=dict(width=0), layer="below", row=1, col=1)
+            tag(max(t, wstart), lo if ay > 0 else hi, label, col, ay)
+
+    evs = [e for e in events if e[2] >= wstart] if clean else list(events)
+    evs = [e for e in evs if (not clean) or lo_v <= e[1] <= hi_v][-(2 if clean else 10):]
+    for st, lv, bt, kind, d in evs:
+        c = "#f59e0b" if kind == "CHoCH" else "#a78bfa"
+        fig.add_shape(type="line", x0=st, x1=bt, y0=lv, y1=lv,
+                      line=dict(color=c, width=1.4, dash="dash"), row=1, col=1)
+        tag(bt, lv, kind + (" ▲" if d == "bull" else " ▼"), c, -38 if d == "bull" else 38)
+
+    keep = 2 if clean else 6
+    up = [x for x in merge_levels(liq_up) if x <= price * 1.03][:keep]
+    dn = [x for x in merge_levels(liq_dn) if x >= price * 0.97][-keep:]
+    for lv in up:
+        fig.add_hline(y=lv, line=dict(color="rgba(239,68,68,.6)", width=1, dash="dot"),
+                      annotation_text=f"BSL {lv:,.0f}", annotation_position="top right",
+                      annotation_font=dict(size=10, color="#fca5a5"), row=1, col=1)
+    for lv in dn:
+        fig.add_hline(y=lv, line=dict(color="rgba(34,197,94,.6)", width=1, dash="dot"),
+                      annotation_text=f"SSL {lv:,.0f}", annotation_position="bottom right",
+                      annotation_font=dict(size=10, color="#86efac"), row=1, col=1)
+
+    shv = sh[sh.index >= wstart].iloc[-6:] if clean else sh.iloc[-60:]
+    slv = sl[sl.index >= wstart].iloc[-6:] if clean else sl.iloc[-60:]
+    fig.add_trace(go.Scatter(x=shv.index, y=shv.values, mode="markers", showlegend=False,
+                             marker=dict(symbol="triangle-down", size=9, color="#ef4444")), row=1, col=1)
+    fig.add_trace(go.Scatter(x=slv.index, y=slv.values, mode="markers", showlegend=False,
+                             marker=dict(symbol="triangle-up", size=9, color="#22c55e")), row=1, col=1)
+
+    for key, color, dash, name in (("sl", "#ef4444", "solid", "SL"), ("t1", "#22c55e", "dash", "T1"),
+                                   ("t2", "#16a34a", "dash", "T2")):
+        v = plan[key]
+        if lo_v <= v <= hi_v:
+            fig.add_hline(y=v, line=dict(color=color, width=1.4, dash=dash),
+                          annotation_text=f"{name} {v:,.0f}", annotation_position="top left",
+                          annotation_font=dict(size=11, color=color), row=1, col=1)
+
+    if has_vol:
+        vcol = np.where(df.Close >= df.Open, "#22c55e", "#ef4444")
+        fig.add_trace(go.Bar(x=df.index, y=df.Volume, marker_color=vcol, opacity=0.6,
+                             showlegend=False, name="Volume"), row=2, col=1)
+        fig.add_trace(go.Scatter(x=df.index, y=df.VOL_AVG, showlegend=False, name="Vol avg",
+                                 line=dict(color="#f59e0b", width=1)), row=2, col=1)
+
+    fig.add_hrect(y0=30, y1=70, fillcolor="rgba(255,255,255,0.04)", line_width=0, row=r_rsi, col=1)
+    fig.add_trace(go.Scatter(x=df.index, y=df.RSI, name="RSI",
+                             line=dict(color="#a855f7", width=1.6)), row=r_rsi, col=1)
+    for y in (30, 70):
+        fig.add_hline(y=y, line=dict(color="gray", dash="dash", width=1), row=r_rsi, col=1)
+    fig.update_yaxes(range=[0, 100], row=r_rsi, col=1)
+
+    hcol = np.where(df.MACD_H >= 0, "rgba(34,197,94,.6)", "rgba(239,68,68,.6)")
+    fig.add_trace(go.Bar(x=df.index, y=df.MACD_H, marker_color=hcol, showlegend=False,
+                         name="MACD hist"), row=r_macd, col=1)
+    fig.add_trace(go.Scatter(x=df.index, y=df.MACD, name="MACD",
+                             line=dict(color="#3b82f6", width=1.4)), row=r_macd, col=1)
+    fig.add_trace(go.Scatter(x=df.index, y=df.MACD_SIG, name="Signal",
+                             line=dict(color="#f59e0b", width=1.4)), row=r_macd, col=1)
+
+    rb = [] if interval == "1wk" else [dict(bounds=["sat", "mon"])]
+    if intraday:
+        rb.append(dict(bounds=[15.5, 9.25], pattern="hour"))
+    pad = (x1 - wstart) * 0.04
+    init = [str(wstart)[:19], str(x1 + pad)[:19]]
+    fig.update_xaxes(rangebreaks=rb, rangeslider_visible=False, showgrid=False, range=init)
+    fig.update_yaxes(gridcolor="rgba(255,255,255,0.06)", fixedrange=True)  # y is auto-fitted by the page script
+    try:  # limit panning to the data (needs a recent plotly; ignored otherwise)
+        fig.update_xaxes(minallowed=str(df.index[0] - pad)[:19], maxallowed=str(x1 + pad * 3)[:19])
+    except Exception:
+        pass
+    fig.update_layout(height=900 if has_vol else 820, margin=dict(l=8, r=8, t=40, b=8),
+                      template="plotly_dark", dragmode=("pan" if interactive else False),
+                      hovermode="x", xaxis_rangeslider_visible=False,
+                      legend=dict(orientation="h", y=1.04, x=0, font=dict(size=11)))
+    return fig, init
+
+
+# ----------------------------------------------------------- page + controls
+SYMS = [("Nifty 50", "^NSEI"), ("Bank Nifty", "^NSEBANK"), ("Reliance", "RELIANCE.NS"),
+        ("TCS", "TCS.NS"), ("HDFC Bank", "HDFCBANK.NS"), ("Infosys", "INFY.NS"), ("SBI", "SBIN.NS")]
+INTERVALS = ["1m", "5m", "15m", "30m", "1h", "1d", "1wk"]
+_INTRA = [("5d", "5 days"), ("1mo", "1 month"), ("60d", "60 days (max)")]
+PERIODS = {
+    "1m": [("1d", "1 day"), ("5d", "5 days"), ("7d", "7 days (max)")],
+    "5m": _INTRA, "15m": _INTRA, "30m": _INTRA,
+    "1h": [("1mo", "1 month"), ("3mo", "3 months"), ("6mo", "6 months"), ("1y", "1 year"), ("2y", "2 years (max)")],
+    "1d": [("6mo", "6 months"), ("1y", "1 year"), ("2y", "2 years"), ("5y", "5 years"),
+           ("10y", "10 years"), ("max", "All available")],
+    "1wk": [("1y", "1 year"), ("5y", "5 years"), ("10y", "10 years"), ("max", "All available")],
+}
+ALLOWED = {k: [v for v, _ in lst] for k, lst in PERIODS.items()}
+DEFAULT_PERIOD = {"1m": "5d", "5m": "5d", "15m": "1mo", "30m": "1mo", "1h": "3mo", "1d": "2y", "1wk": "5y"}
+_cache = {}
+
+
+def cached_load(symbol, interval, period):
+    k, now = (symbol, interval, period), time.time()
+    if k in _cache and now - _cache[k][0] < 20:
+        return _cache[k][1]
+    df = load(symbol, interval, period)
+    if not df.empty:
+        _cache[k] = (now, df)
+    return df
+
+
+def parse_params(q):
+    g = lambda k, d: ((q.get(k) or [d])[0] or d).strip()
+    symbol = g("symbol", "^NSEI").upper()
+    if "." not in symbol and not symbol.startswith("^") and "=" not in symbol:
+        symbol += ".NS"
+    interval = g("interval", "15m")
+    if interval not in INTERVALS:
+        interval = "15m"
+    period = g("period", DEFAULT_PERIOD[interval])
+    if period not in ALLOWED[interval]:
+        period = DEFAULT_PERIOD[interval]
+
+    def num(k, d, lo, hi, cast):
+        try:
+            return min(max(cast(g(k, str(d))), lo), hi)
+        except ValueError:
+            return d
+    return dict(symbol=symbol, interval=interval, period=period,
+                bars=num("bars", 150, 20, 2000, int), detail=g("detail", "clean"),
+                view=g("view", "interactive"), refresh=num("refresh", 0, 0, 600, int),
+                capital=num("capital", 100000, 1000, 100000000, int),
+                risk=num("risk", 1.0, 0.1, 5.0, float))
+
+
+CSS = """body{background:#0e1117;color:#e5e7eb;font-family:sans-serif;margin:10px}
+table{border-collapse:collapse;margin:6px 0 14px}td,th{border:1px solid #374151;padding:6px 10px;text-align:left}
+th{background:#1f2937}h2{margin:18px 0 4px}.big{font-size:22px;margin-bottom:4px}
+form{display:flex;flex-wrap:wrap;gap:8px;align-items:flex-end;margin:8px 0}
+input,select,button{font-size:16px;padding:8px 10px;background:#1f2937;color:#e5e7eb;border:1px solid #4b5563;border-radius:6px}
+button{background:#2563eb;border-color:#2563eb;margin:2px 4px 2px 0}
+.chips a{display:inline-block;margin:3px 4px 3px 0;padding:8px 13px;border-radius:16px;background:#1f2937;
+color:#e5e7eb;text-decoration:none;border:1px solid #4b5563}.chips a.on{background:#2563eb;border-color:#2563eb}
+.chips b{margin-right:6px;color:#9ca3af}
+label{font-size:13px;color:#9ca3af;display:flex;flex-direction:column;gap:2px}
+.tools{margin:6px 0}"""
+
+NAV_JS = r"""
+function banner(t){var b=document.getElementById('bn');
+ if(!b){b=document.createElement('div');b.id='bn';
+  b.style.cssText='position:fixed;top:0;left:0;right:0;background:#b45309;color:#fff;padding:10px;z-index:9999;text-align:center;font-size:15px';
+  document.body.appendChild(b);}
+ b.textContent=t;b.style.display=t?'block':'none';}
+function sleep(ms){return new Promise(function(r){setTimeout(r,ms);});}
+async function alive(){
+ for(var i=0;i<8;i++){
+  try{var r=await fetch('/ping',{cache:'no-store'});if(r.ok){banner('');return true;}}catch(e){}
+  banner('Reconnecting to the analyzer ('+(i+1)+'/8). Keep Pydroid open...');await sleep(1500);}
+ banner('Cannot reach the analyzer. Open Pydroid, make sure the script is running, then tap again.');
+ return false;}
+async function go(url){if(await alive()){banner('Loading...');location.href=url;}}
+function nav(a){go(a.getAttribute('href'));return false;}
+function goForm(f){go('/?'+new URLSearchParams(new FormData(f)).toString());return false;}
+var AUTO=__REFRESH__;
+if(AUTO>0){setInterval(async function(){if(!document.hidden&&await alive()){location.reload();}},AUTO*1000);}
+"""
+
+CHART_JS = r"""
+(function(){
+ var gd=document.getElementById('chart');
+ if(!gd||!window.Plotly){return;}
+ var INIT=__INIT__, busy=false;
+ function key(s){return String(s).replace('T',' ').slice(0,19);}
+ function ms(s){return Date.parse(key(s).replace(' ','T'));}
+ function f2(n){return (n<10?'0':'')+n;}
+ function str(m){var d=new Date(m);return d.getFullYear()+'-'+f2(d.getMonth()+1)+'-'+f2(d.getDate())+' '+f2(d.getHours())+':'+f2(d.getMinutes())+':'+f2(d.getSeconds());}
+ function traces(){return gd._fullData||gd.data||[];}
+ function xr(){var r=gd._fullLayout.xaxis.range;return [ms(r[0]),ms(r[1])];}
+ function bounds(){
+  var t=traces().filter(function(q){return q.type==='candlestick';})[0];
+  if(!t||!t.x||!t.x.length){return null;}
+  var n=t.x.length,a=ms(t.x[0]),b=ms(t.x[n-1]);
+  var step=n>1?Math.max(ms(t.x[n-1])-ms(t.x[n-2]),60000):60000;
+  return {min:a,max:b+(b-a)*0.05,step:step};}
+ function fit(){
+  if(!gd._fullLayout){return;}
+  var r=gd._fullLayout.xaxis.range,lo=key(r[0]),hi=key(r[1]),box={};
+  traces().forEach(function(t){
+   if(!t.x||t.name==='RSI'||t.mode==='markers'){return;}
+   var ax=t.yaxis||'y',arr1,arr2;
+   if(t.type==='candlestick'){arr1=t.low;arr2=t.high;}else{arr1=t.y;arr2=t.y;}
+   if(!arr1){return;}
+   var b=box[ax]=box[ax]||[Infinity,-Infinity];
+   for(var i=0;i<t.x.length;i++){
+    var k=key(t.x[i]);if(k<lo||k>hi){continue;}
+    var a=arr1[i],c=arr2[i];
+    if(a!=null&&isFinite(a)&&a<b[0]){b[0]=a;}
+    if(c!=null&&isFinite(c)&&c>b[1]){b[1]=c;}
+    if(t.type==='bar'){if(0<b[0]){b[0]=0;}}
+   }});
+  var upd={};
+  Object.keys(box).forEach(function(ax){
+   var b=box[ax];if(!isFinite(b[0])||!isFinite(b[1])){return;}
+   var span=(b[1]-b[0])||Math.abs(b[1])*0.01||1,name='yaxis'+ax.slice(1);
+   var low=b[0]<0||ax==='y'||ax==='y3'?b[0]-span*0.08:0;
+   upd[name+'.range']=[low,b[1]+span*0.08];
+  });
+  if(Object.keys(upd).length){busy=true;Plotly.relayout(gd,upd).then(function(){busy=false;},function(){busy=false;});}
+ }
+ function setX(a,b){Plotly.relayout(gd,{'xaxis.range':[str(a),str(b)]}).then(fit);}
+ window.zoomBy=function(f){var r=xr(),B=bounds();if(!B){return;}
+  var span=Math.min(Math.max((r[1]-r[0])*f,B.step*8),B.max-B.min),right=Math.min(r[1],B.max),left=right-span;
+  if(left<B.min){left=B.min;right=left+span;}setX(left,right);};
+ window.panBy=function(d){var r=xr(),B=bounds();if(!B){return;}
+  var s=(r[1]-r[0])*d,a=r[0]+s,b=r[1]+s;
+  if(b>B.max){a-=b-B.max;b=B.max;}if(a<B.min){b+=B.min-a;a=B.min;}setX(a,b);};
+ window.resetX=function(){setX(ms(INIT[0]),ms(INIT[1]));};
+ window.allX=function(){var B=bounds();if(B){setX(B.min,B.max);}};
+ gd.on&&gd.on('plotly_relayout',function(e){
+  if(busy||!e){return;}
+  for(var k in e){if(k.indexOf('xaxis')===0){fit();return;}}});
+ setTimeout(fit,150);setTimeout(fit,900);
+})();
+"""
+
+
+def sel(name, choices, cur, auto=True):
+    o = ""
+    for c in choices:
+        v, lab = (c if isinstance(c, tuple) else (c, c))
+        o += f'<option value="{_html.escape(str(v))}"{" selected" if str(v) == str(cur) else ""}>{lab}</option>'
+    oc = ' onchange="goForm(this.form)"' if auto else ""
+    return f'<select name="{name}"{oc}>{o}</select>'
+
+
+def controls(p):
+    base = {k: p[k] for k in ("symbol", "interval", "period", "bars", "detail", "view", "refresh", "capital", "risk")}
+
+    def link(**ch):
+        d = dict(base); d.update(ch)
+        if "interval" in ch and d["period"] not in ALLOWED[d["interval"]]:
+            d["period"] = DEFAULT_PERIOD[d["interval"]]
+        return "/?" + _html.escape(urlencode(d))
+
+    def chips(items, cur, key):
+        return "".join(f'<a class="{"on" if v == cur else ""}" href="{link(**{key: v})}" onclick="return nav(this)">{lab}</a>'
+                       for v, lab in items)
+    ci = chips([(i, i) for i in INTERVALS], p["interval"], "interval")
+    cp = chips(PERIODS[p["interval"]], p["period"], "period")
+    cs = chips([(sy, nm) for nm, sy in SYMS], p["symbol"], "symbol")
+    return f"""<div class="chips"><b>Candle</b>{ci}</div>
+<div class="chips"><b>Period</b>{cp}</div>
+<div class="chips"><b>Stock</b>{cs}</div>
+<form method="get" action="/" onsubmit="return goForm(this)">
+<label>Symbol<input name="symbol" value="{_html.escape(p['symbol'])}" size="12"></label>
+<label>Candle{sel('interval', INTERVALS, p['interval'])}</label>
+<label>Period{sel('period', PERIODS[p['interval']], p['period'])}</label>
+<label>Bars in first view{sel('bars', [40, 80, 150, 300, 500, 1000], p['bars'])}</label>
+<label>Detail{sel('detail', [('clean', 'Clean'), ('full', 'Full')], p['detail'])}</label>
+<label>Chart{sel('view', [('interactive', 'Interactive'), ('static', 'Static (easy scroll)')], p['view'])}</label>
+<label>Auto-refresh{sel('refresh', [(0, 'Off'), (30, '30 s'), (60, '1 min'), (120, '2 min')], p['refresh'])}</label>
+<label>Capital Rs<input name="capital" value="{p['capital']}" size="8"></label>
+<label>Risk %{sel('risk', [0.5, 1.0, 2.0], p['risk'])}</label>
+<button type="submit">Update</button></form>"""
+
+
+def page(body, p):
+    nav_js = NAV_JS.replace("__REFRESH__", str(int(p["refresh"])))
+    return (f'<!doctype html><html><head><meta charset="utf-8">'
+            '<meta name="viewport" content="width=device-width, initial-scale=1">'
+            f'<title>{_html.escape(p["symbol"])} analysis</title><style>{CSS}</style>'
+            f'<script>{nav_js}</script></head><body>'
+            f'{body}<p><i>Educational use only. Not investment advice.</i></p></body></html>')
+
+
+def fmt(v):
+    return "-" if v is None or (isinstance(v, float) and np.isnan(v)) else f"{v:,.2f}"
+
+
+def table(rows, header):
+    h = "".join(f"<th>{x}</th>" for x in header)
+    b = "".join("<tr>" + "".join(f"<td>{c}</td>" for c in r) + "</tr>" for r in rows)
+    return f"<table><tr>{h}</tr>{b}</table>"
+
+
+def build_parts(p, swing_n=5):
+    """Returns the page in three pieces (or None if there is not enough data)."""
+    raw = cached_load(p["symbol"], p["interval"], p["period"])
+    if raw.empty or len(raw) < 60:
+        return None
+    df = add_indicators(raw)
+    sh, sl = swing_points(df, swing_n)
+    struct = market_structure(df, sh, sl)
+    events = structure_events(df, sh, sl, swing_n)
+    obs, fvgs = order_blocks(df), fair_value_gaps(df)
+    price = df.Close.iloc[-1]
+    liq_up, liq_dn, eqh, eql = liquidity_levels(sh, sl, price)
+    bull_p, bear_p, nb, nr = reversal_probability(df, sh, sl)
+    bias = bias_score(df, struct)
+    plan = trade_plan(df, sh, sl, liq_up, liq_dn, bias >= 0)
+    r = df.iloc[-1]
+    chg = (price / df.Close.iloc[-2] - 1) * 100
+    qty = int((p["capital"] * p["risk"] / 100) / plan["risk"]) if plan["risk"] > 0 else 0
+
+    interactive = p["view"] != "static"
+    fig, init = build_chart(df, sh, sl, obs, fvgs, events, liq_up, liq_dn, plan, p["interval"],
+                            p["bars"], p["detail"] != "full", interactive)
+    config = {"displaylogo": False, "doubleClick": False, "scrollZoom": interactive,
+              "staticPlot": not interactive, "displayModeBar": False}
+    chart = fig.to_html(full_html=False, include_plotlyjs="cdn", config=config, div_id="chart")
+    tools = ""
+    if interactive:
+        tools = ('<div class="tools"><button type="button" onclick="zoomBy(0.6)">＋ Zoom in</button>'
+                 '<button type="button" onclick="zoomBy(1.6)">－ Zoom out</button>'
+                 '<button type="button" onclick="panBy(-0.4)">◀ Older</button>'
+                 '<button type="button" onclick="panBy(0.4)">Newer ▶</button>'
+                 '<button type="button" onclick="resetX()">Reset</button>'
+                 '<button type="button" onclick="allX()">All data</button></div>')
+        chart += "<script>" + CHART_JS.replace("__INIT__", json.dumps(init)) + "</script>"
+
+    plan_rows = [["Entry (last close)", fmt(plan["entry"])], ["Stop-loss", fmt(plan["sl"])],
+                 ["Target 1 (1.5R)", fmt(plan["t1"])], ["Target 2 (2.5R)", fmt(plan["t2"])],
+                 ["Target 3 (3.5R)", fmt(plan["t3"])], ["Nearest liquidity target", fmt(plan["liq_target"])]]
+    zones = []
+    for name, z in (("Bullish order block", obs[0]), ("Bearish order block", obs[1]),
+                    ("Bullish FVG", fvgs[0]), ("Bearish FVG", fvgs[1])):
+        for t, lo, hi in z:
+            zones.append([name, str(t)[:16], fmt(lo), fmt(hi)])
+    ev_rows = [[kind + (" up" if d == "bull" else " down"), fmt(lv), str(bt)[:16]]
+               for st, lv, bt, kind, d in events[-6:]]
+    has_vol = df.Volume.sum() > 0
+    ind_rows = [["RSI (14)", f"{r.RSI:.1f}"],
+                ["SMA 20 / 50 / 200", f"{fmt(r.SMA20)} / {fmt(r.SMA50)} / {fmt(r.SMA200)}"],
+                ["EMA 9 / 21", f"{fmt(r.EMA9)} / {fmt(r.EMA21)}"],
+                ["MACD / Signal / Hist", f"{r.MACD:.2f} / {r.MACD_SIG:.2f} / {r.MACD_H:.2f}"],
+                ["ATR (14)", fmt(r.ATR)],
+                ["Relative volume", f"{r.RVOL:.2f}x" if has_vol else "n/a (index has no volume)"]]
+    bias_txt = "Bullish" if bias > 1 else "Bearish" if bias < -1 else "Neutral"
+    top = f"""<div class="big"><b>{_html.escape(p['symbol'])}</b> {price:,.2f} ({chg:+.2f}%) | RSI {r.RSI:.0f} | Bias {bias:+d} ({bias_txt})</div>
+<div>Last bar: {df.index[-1]} | {p['interval']} candles, {p['period']} ({len(df)} bars loaded) | Yahoo data may be ~15 min delayed | Generated {time.strftime('%H:%M:%S')}</div>"""
+    rest = f"""<h2>Swing plan: {plan['side']}</h2>{table(plan_rows, ['Level', 'Price'])}
+<div>Risk per share {fmt(plan['risk'])}. At {p['risk']}% risk on Rs {p['capital']:,}: <b>{qty} shares</b>.</div>
+<h2>Reversal scores (heuristic, not a calibrated probability)</h2>
+<div>Bullish: <b>{bull_p:.0f}/100</b> &nbsp; Bearish: <b>{bear_p:.0f}/100</b></div>
+<ul>{''.join('<li>🟢 ' + n + '</li>' for n in nb)}{''.join('<li>🔴 ' + n + '</li>' for n in nr)}</ul>
+<h2>Smart money</h2>
+<div>Structure: <b>{struct['trend']}</b> | Latest event: <b>{struct['event']}</b></div>
+<h3>Recent BOS / CHoCH</h3>{table(ev_rows, ['Event', 'Level', 'Broken at']) if ev_rows else '<div>None found.</div>'}
+<h3>Order blocks and FVGs</h3>{table(zones, ['Zone', 'Candle', 'Low', 'High']) if zones else '<div>No open zones.</div>'}
+<div>Buy-side liquidity (above): {', '.join(fmt(x) for x in liq_up) or '-'}</div>
+<div>Sell-side liquidity (below): {', '.join(fmt(x) for x in liq_dn) or '-'}</div>
+<div>Equal highs: {', '.join(fmt(x) for x in eqh) or '-'} | Equal lows: {', '.join(fmt(x) for x in eql) or '-'}</div>
+<h2>Indicators</h2>{table(ind_rows, ['Indicator', 'Value'])}"""
+    return dict(top=top, chart=tools + chart, rest=rest,
+                chart_h=(900 if has_vol else 820) + 110, rest_rows=len(zones) + len(ev_rows))
+
+
+def render(p, swing_n=5):
+    form = controls(p)
+    parts = build_parts(p, swing_n)
+    if parts is None:
+        return page(form + "<p>Not enough data. Check the symbol (for example RELIANCE.NS) "
+                    "or choose a longer period.</p>", p)
+    return page(form + parts["top"] + parts["chart"] + parts["rest"], p)
+
+
+def embed_page(inner):
+    """Minimal dark page used inside Streamlit iframes."""
+    return ('<!doctype html><html><head><meta charset="utf-8">'
+            '<meta name="viewport" content="width=device-width, initial-scale=1">'
+            f'<style>{CSS}</style></head><body>{inner}</body></html>')
+
+
+
+
+def make_handler():
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            try:
+                msg = fmt % args
+            except Exception:
+                msg = str(fmt)
+            if "/ping" not in msg:
+                print(time.strftime("%H:%M:%S"), msg[:90])
+
+        def _send(self, code, data, ctype="text/html; charset=utf-8"):
+            try:
+                self.send_response(code)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        def do_GET(self):
+            u = urlparse(self.path)
+            if u.path == "/ping":
+                return self._send(200, b"ok", "text/plain")
+            if u.path not in ("/", "/index.html", "/report.html"):
+                return self._send(404, b"not found", "text/plain")
+            p = parse_params(parse_qs(u.query))
+            try:
+                body = render(p)
+            except Exception as e:
+                import traceback
+                traceback.print_exc()
+                body = page(controls(p) + f"<p>Error: {_html.escape(str(e))}</p>", p)
+            self._send(200, body.encode("utf-8"))
+    return H
+
+
+if __name__ == "__main__":
+    srv, port = None, None
+    for port in (8000, 8001, 8080, 8888):
+        try:
+            srv = ThreadingHTTPServer(("127.0.0.1", port), make_handler())
+            break
+        except OSError:
+            continue
+    if srv is None:
+        print("Could not start the local server (ports busy). Close other runs and try again.")
+    else:
+        url = f"http://localhost:{port}/"
+        print("Indian Stock Analyzer is running.\nOpen Chrome and go to:\n   " + url)
+        print("Change stock, candle and period on the page itself.")
+        print("Keep this Pydroid screen running (use split screen or pop-up view).")
+        print("Press the Stop button in Pydroid to quit.")
+        print("Started at", time.strftime("%H:%M:%S"), "- requests will be listed below.")
+        try:
+            webbrowser.open(url)
+        except Exception:
+            pass
+        try:
+            srv.serve_forever()
+        except KeyboardInterrupt:
+            pass

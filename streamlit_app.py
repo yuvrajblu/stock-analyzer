@@ -1,0 +1,69 @@
+"""
+Indian Stock Analyzer - Streamlit Cloud front end.
+Uses analyzer.py for all the analysis (RSI, MACD, MAs, volume, SMC, liquidity,
+swing stop-loss/targets, reversal score). Educational use only.
+"""
+import streamlit as st
+import streamlit.components.v1 as components
+
+import analyzer as A
+
+st.set_page_config(page_title="Indian Stock Analyzer", layout="wide",
+                   initial_sidebar_state="collapsed")
+st.markdown("<style>.block-container{padding-top:1.2rem}</style>", unsafe_allow_html=True)
+st.title("Indian Stock Analyzer")
+
+# ---------------------------------------------------------------- controls
+names = [n for n, _ in A.SYMS] + ["Other"]
+c1, c2 = st.columns([3, 2])
+with c1:
+    pick = st.radio("Stock", names, horizontal=True)
+with c2:
+    custom = st.text_input("Other symbol (e.g. TATAMOTORS.NS)", "TATAMOTORS.NS",
+                           disabled=(pick != "Other"))
+symbol = custom.strip() if pick == "Other" else dict(A.SYMS)[pick]
+
+interval = st.radio("Candle interval", A.INTERVALS, index=2, horizontal=True)
+periods = A.PERIODS[interval]
+values = [v for v, _ in periods]
+period = st.radio("Time period (longest available history is the last option)", values,
+                  index=values.index(A.DEFAULT_PERIOD[interval]),
+                  format_func=dict(periods).get, horizontal=True, key=f"period_{interval}")
+
+with st.expander("More settings"):
+    m1, m2, m3 = st.columns(3)
+    bars = m1.selectbox("Bars in first view", [40, 80, 150, 300, 500, 1000], index=2)
+    detail = m2.selectbox("Detail", ["clean", "full"],
+                          format_func=lambda v: "Clean" if v == "clean" else "Full")
+    view = m3.selectbox("Chart", ["interactive", "static"],
+                        format_func=lambda v: "Interactive" if v == "interactive" else "Static")
+    n1, n2, n3 = st.columns(3)
+    refresh = n1.selectbox("Auto-refresh", [0, 30, 60, 120],
+                           format_func=lambda v: "Off" if v == 0 else f"{v} s")
+    capital = n2.number_input("Capital (Rs)", 1000, 100000000, 100000, step=10000)
+    risk = n3.selectbox("Risk per trade (%)", [0.5, 1.0, 2.0], index=1)
+
+q = {"symbol": [symbol], "interval": [interval], "period": [period], "bars": [str(bars)],
+     "detail": [detail], "view": [view], "refresh": [str(refresh)],
+     "capital": [str(capital)], "risk": [str(risk)]}
+p = A.parse_params(q)
+
+
+# ----------------------------------------------------------------- display
+@st.fragment(run_every=(p["refresh"] or None))
+def show(p):
+    with st.spinner("Loading market data..."):
+        parts = A.build_parts(p)
+    if parts is None:
+        st.error("Could not load enough data for this symbol/period. "
+                 "Check the symbol, try another period, or wait a minute and retry.")
+        if A.LAST_ERR:
+            st.caption(f"Data source message: {A.LAST_ERR}")
+        return
+    components.html(A.embed_page(parts["top"] + parts["chart"]),
+                    height=parts["chart_h"], scrolling=False)
+    components.html(A.embed_page(parts["rest"]),
+                    height=1150 + 34 * parts["rest_rows"], scrolling=True)
+
+
+show(p)
