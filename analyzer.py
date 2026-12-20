@@ -310,6 +310,34 @@ def structure_events(df, sh, sl, n):
     return events
 
 
+def future_times(index, interval, k):
+    """Next k bar times in trading time (skips weekends and after-hours), used for right-hand padding."""
+    last, out = index[-1], []
+    if interval == "1wk":
+        return [last + pd.Timedelta(days=7 * (i + 1)) for i in range(k)]
+    if interval == "1d":
+        t = last
+        while len(out) < k:
+            t = t + pd.Timedelta(days=1)
+            if t.weekday() < 5:
+                out.append(t)
+        return out
+    step = pd.Timedelta(minutes={"1m": 1, "5m": 5, "15m": 15, "30m": 30, "1h": 60}[interval])
+    t = last
+    while len(out) < k:
+        t = t + step
+        mm = t.hour * 60 + t.minute
+        if t.weekday() >= 5 or mm < 555 or mm >= 930:      # outside 09:15-15:30 Mon-Fri
+            d = t.normalize()
+            if not (t.weekday() < 5 and mm < 555):
+                d += pd.Timedelta(days=1)
+            while d.weekday() >= 5:
+                d += pd.Timedelta(days=1)
+            t = d + pd.Timedelta(hours=9, minutes=15)
+        out.append(t)
+    return out
+
+
 def build_chart(df, sh, sl, obs, fvgs, events, liq_up, liq_dn, plan, interval,
                 bars=150, clean=True, interactive=True):
     """df = ALL bars (so you can zoom out / pan back); the first view shows the last `bars`."""
@@ -416,21 +444,24 @@ def build_chart(df, sh, sl, obs, fvgs, events, liq_up, liq_dn, plan, interval,
     rb = [] if interval == "1wk" else [dict(bounds=["sat", "mon"])]
     if intraday:
         rb.append(dict(bounds=[15.5, 9.25], pattern="hour"))
-    pad = (x1 - wstart) * 0.04
-    init = [str(wstart)[:19], str(x1 + pad)[:19]]
+    k_init = max(6, int(round(0.15 * len(win))))      # blank bars shown to the right at first
+    k_max = max(30, int(round(0.8 * len(win))))       # how far you may drag into the blank area
+    fut = future_times(df.index, interval, k_max)
+    init = [str(wstart)[:19], str(fut[k_init - 1])[:19]]
+    maxx = str(fut[-1])[:19]
     fig.update_xaxes(rangebreaks=rb, rangeslider_visible=False, showgrid=False, range=init)
     fig.update_yaxes(gridcolor="rgba(255,255,255,0.06)", fixedrange=True)  # y is auto-fitted by the page script
     span_w = max(win.High.max() - win.Low.min(), price * 0.001)
     fig.update_yaxes(range=[win.Low.min() - 0.08 * span_w, win.High.max() + 0.08 * span_w], row=1, col=1)
-    try:  # limit panning to the data (needs a recent plotly; ignored otherwise)
-        fig.update_xaxes(minallowed=str(df.index[0] - pad)[:19], maxallowed=str(x1 + pad * 3)[:19])
+    try:  # limit panning to the data plus the blank area (needs a recent plotly; ignored otherwise)
+        fig.update_xaxes(minallowed=str(df.index[0])[:19], maxallowed=maxx)
     except Exception:
         pass
     fig.update_layout(height=900 if has_vol else 820, margin=dict(l=8, r=8, t=40, b=8),
                       template="plotly_dark", dragmode=("pan" if interactive else False),
                       hovermode="x", xaxis_rangeslider_visible=False,
                       legend=dict(orientation="h", y=1.04, x=0, font=dict(size=11)))
-    return fig, init
+    return fig, init, maxx
 
 
 
@@ -695,7 +726,7 @@ CHART_JS = r"""
 (function(){
  var gd=document.getElementById('chart');
  if(!gd||!window.Plotly){return;}
- var INIT=__INIT__, busy=false;
+ var INIT=__INIT__, MAXX='__MAXX__', busy=false;
  function key(s){return String(s).replace('T',' ').slice(0,19);}
  function ms(s){return Date.parse(key(s).replace(' ','T'));}
  function f2(n){return (n<10?'0':'')+n;}
@@ -707,7 +738,7 @@ CHART_JS = r"""
   if(!t||!t.x||!t.x.length){return null;}
   var n=t.x.length,a=ms(t.x[0]),b=ms(t.x[n-1]);
   var step=n>1?Math.max(ms(t.x[n-1])-ms(t.x[n-2]),60000):60000;
-  return {min:a,max:b+(b-a)*0.05,step:step};}
+  return {min:a,max:ms(MAXX),step:step};}
  function fit(){
   if(!gd._fullLayout){return;}
   var r=gd._fullLayout.xaxis.range,lo=key(r[0]),hi=key(r[1]),box={};
@@ -741,7 +772,7 @@ CHART_JS = r"""
   var s=(r[1]-r[0])*d,a=r[0]+s,b=r[1]+s;
   if(b>B.max){a-=b-B.max;b=B.max;}if(a<B.min){b+=B.min-a;a=B.min;}setX(a,b);};
  window.resetX=function(){setX(ms(INIT[0]),ms(INIT[1]));};
- window.allX=function(){var B=bounds();if(B){setX(B.min,B.max);}};
+ window.allX=function(){var B=bounds();if(B){setX(B.min,ms(INIT[1]));}};
  gd.on&&gd.on('plotly_relayout',function(e){
   if(busy||!e){return;}
   for(var k in e){if(k.indexOf('xaxis')===0){fit();return;}}});
@@ -830,7 +861,7 @@ def build_parts(p, swing_n=5):
     qty = int((p["capital"] * p["risk"] / 100) / plan["risk"]) if plan["risk"] > 0 else 0
 
     interactive = p["view"] != "static"
-    fig, init = build_chart(df, sh, sl, obs, fvgs, events, liq_up, liq_dn, plan, p["interval"],
+    fig, init, maxx = build_chart(df, sh, sl, obs, fvgs, events, liq_up, liq_dn, plan, p["interval"],
                             p["bars"], p["detail"] != "full", interactive)
     config = {"displaylogo": False, "doubleClick": False, "scrollZoom": interactive,
               "staticPlot": not interactive, "displayModeBar": False}
@@ -843,7 +874,7 @@ def build_parts(p, swing_n=5):
                  '<button type="button" onclick="panBy(0.4)">Newer ▶</button>'
                  '<button type="button" onclick="resetX()">Reset</button>'
                  '<button type="button" onclick="allX()">All data</button></div>')
-        chart += "<script>" + CHART_JS.replace("__INIT__", json.dumps(init)) + "</script>"
+        chart += "<script>" + CHART_JS.replace("__INIT__", json.dumps(init)).replace("__MAXX__", maxx) + "</script>"
 
     plan_rows = [["Entry (last close)", fmt(plan["entry"])], ["Stop-loss", fmt(plan["sl"])],
                  ["Target 1 (1.5R)", fmt(plan["t1"])], ["Target 2 (2.5R)", fmt(plan["t2"])],
