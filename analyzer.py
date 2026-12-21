@@ -39,7 +39,7 @@ def parse_chart(js) -> pd.DataFrame:
     return df[~df.index.duplicated(keep="last")]
 
 
-VERSION = "build 10"
+VERSION = "build 11"
 FALLBACK_RANGE = {"7d": "5d", "60d": "1mo"}
 LAST_ERR = ""
 
@@ -352,7 +352,7 @@ def future_times(index, interval, k, market="nse"):
 
 
 def build_chart(df, sh, sl, obs, fvgs, events, liq_up, liq_dn, plan, interval,
-                bars=150, clean=True, interactive=True, market="nse", gift=0.0, sigs=None):
+                bars=150, clean=True, interactive=True, market="nse", gift=0.0, sigs=None, mc=None, fcast=True):
     """df = ALL bars (so you can zoom out / pan back); the first view shows the last `bars`."""
     intraday = interval not in ("1d", "1wk")
     wi = max(0, len(df) - bars)
@@ -364,6 +364,10 @@ def build_chart(df, sh, sl, obs, fvgs, events, liq_up, liq_dn, plan, interval,
     rows = 4 if has_vol else 3
     heights = [0.56, 0.12, 0.16, 0.16] if has_vol else [0.64, 0.18, 0.18]
     r_rsi, r_macd = (3, 4) if has_vol else (2, 3)
+    H_f = mc["pct"].shape[1] if (fcast and mc is not None) else 0
+    k_init = max(6, int(round(0.15 * len(win))), min(H_f + 3, max(6, len(win))))   # blank bars shown at first
+    k_max = max(30, int(round(0.8 * len(win))), H_f + 10, k_init + 5)              # how far you can go right
+    fut = future_times(df.index, interval, k_max, market)
     fig = make_subplots(rows=rows, cols=1, shared_xaxes=True,
                         row_heights=heights, vertical_spacing=0.03)
 
@@ -424,6 +428,25 @@ def build_chart(df, sh, sl, obs, fvgs, events, liq_up, liq_dn, plan, interval,
     fig.add_trace(go.Scatter(x=slv.index, y=slv.values, mode="markers", showlegend=False,
                              marker=dict(symbol="triangle-up", size=9, color="#22c55e")), row=1, col=1)
 
+    if H_f:
+        P_, base_ = mc["pct"], mc["price"]
+        xs_ = [df.index[-1]] + list(fut[:H_f])
+        for hi_i, lo_i, col_ in ((4, 0, "rgba(59,130,246,0.14)"), (3, 1, "rgba(59,130,246,0.26)")):
+            fig.add_trace(go.Scatter(x=xs_, y=[base_] + list(P_[hi_i]), mode="lines", line=dict(width=0),
+                                     showlegend=False, hoverinfo="skip"), row=1, col=1)
+            fig.add_trace(go.Scatter(x=xs_, y=[base_] + list(P_[lo_i]), mode="lines", fill="tonexty", fillcolor=col_,
+                                     line=dict(width=0), showlegend=False, hoverinfo="skip"), row=1, col=1)
+        fig.add_trace(go.Scatter(x=xs_, y=[base_] + list(P_[2]), mode="lines", name="Forecast median",
+                                 line=dict(color="#e5e7eb", width=1.2, dash="dot")), row=1, col=1)
+        fo, fh, fl, fc_ = forecast_candles(df, mc, H_f)
+        fig.add_trace(go.Candlestick(x=list(fut[:H_f]), open=fo, high=fh, low=fl, close=fc_,
+                                     name="Forecast candles (illustrative)", opacity=0.85,
+                                     increasing=dict(line=dict(color="#4ade80", width=1), fillcolor="rgba(74,222,128,0.30)"),
+                                     decreasing=dict(line=dict(color="#f87171", width=1), fillcolor="rgba(248,113,113,0.30)")),
+                      row=1, col=1)
+        fig.add_annotation(x=fut[min(H_f - 1, 2)], y=float(np.max(P_[4])), text="Forecast (estimate)", showarrow=False,
+                           font=dict(size=11, color="#93c5fd"), bgcolor="rgba(0,0,0,0.5)", row=1, col=1)
+
     if sigs:
         atr_v = df.ATR.values
         for side, sym_, col, nm in (("buy", "triangle-up", "#22c55e", "Buy signal"), ("sell", "triangle-down", "#ef4444", "Sell signal")):
@@ -481,20 +504,20 @@ def build_chart(df, sh, sl, obs, fvgs, events, liq_up, liq_dn, plan, interval,
         fig.add_hline(y=gift, line=dict(color="#f97316", width=1.6, dash="dashdot"),
                       annotation_text=f"GIFT Nifty {gift:,.0f}", annotation_position="top left",
                       annotation_font=dict(size=11, color="#fdba74"), row=1, col=1)
-    k_init = max(6, int(round(0.15 * len(win))))      # blank bars shown to the right at first
-    k_max = max(30, int(round(0.8 * len(win))))       # how far you may drag into the blank area
-    fut = future_times(df.index, interval, k_max, market)
     init = [str(wstart)[:19], str(fut[k_init - 1])[:19]]
-    maxx = str(fut[-1])[:19]
+    futs = [str(t)[:19] for t in fut]
     fig.update_xaxes(rangebreaks=rb, rangeslider_visible=False, showgrid=False, range=init)
     fig.update_yaxes(gridcolor="rgba(255,255,255,0.06)", fixedrange=True)  # y is auto-fitted by the page script
-    span_w = max(win.High.max() - win.Low.min(), price * 0.001)
-    fig.update_yaxes(range=[win.Low.min() - 0.08 * span_w, win.High.max() + 0.08 * span_w], row=1, col=1)
+    y_lo, y_hi = win.Low.min(), win.High.max()
+    if H_f:
+        y_lo, y_hi = min(y_lo, float(np.min(mc["pct"][0]))), max(y_hi, float(np.max(mc["pct"][4])))
+    span_w = max(y_hi - y_lo, price * 0.001)
+    fig.update_yaxes(range=[y_lo - 0.08 * span_w, y_hi + 0.08 * span_w], row=1, col=1)
     fig.update_layout(height=900 if has_vol else 820, margin=dict(l=8, r=8, t=40, b=8),
-                      template="plotly_dark", dragmode=("pan" if interactive else False),
+                      template="plotly_dark", dragmode=False,
                       hovermode="x", xaxis_rangeslider_visible=False,
                       legend=dict(orientation="h", y=1.04, x=0, font=dict(size=11)))
-    return fig, init, maxx
+    return fig, init, futs
 
 
 
@@ -595,6 +618,18 @@ def outlook(an):
     return lab, conf, f"Based on {an['n']} similar past setups (overlapping windows, so the true sample is smaller)."
 
 
+
+def forecast_candles(df, mc, H):
+    """One typical simulated path (closest to the median path), drawn as candles with historical wick sizes."""
+    paths, med = mc["paths"][:, :H], mc["pct"][2, :H]
+    path = paths[int(((paths - med) ** 2).sum(axis=1).argmin())]
+    o = np.concatenate([[mc["price"]], path[:-1]])
+    body_hi, body_lo = np.maximum(df.Open, df.Close), np.minimum(df.Open, df.Close)
+    uw = float(np.median((df.High - body_hi).values[-300:]))
+    lw = float(np.median((body_lo - df.Low).values[-300:]))
+    return list(o), list(np.maximum(o, path) + uw), list(np.minimum(o, path) - lw), list(path)
+
+
 def forecast_fig(plan, mc, H):
     pct = np.hstack([np.full((5, 1), mc["price"]), mc["pct"]])
     x = list(range(H + 1))
@@ -618,9 +653,9 @@ def forecast_fig(plan, mc, H):
     return fig
 
 
-def forecast_section(p, df, plan, liq_up, liq_dn):
+def forecast_section(p, df, plan, liq_up, liq_dn, mc=None):
     H = p["horizon"]
-    mc = monte_carlo(df, plan, liq_up, liq_dn, H)
+    mc = mc if mc is not None else monte_carlo(df, plan, liq_up, liq_dn, H)
     an = analog_stats(df, plan, H)
     lab, conf, why = outlook(an)
     pr, pc = mc["price"], mc["pct"][:, -1]
@@ -1058,6 +1093,7 @@ def parse_params(q):
                 bars=num("bars", 150, 20, 2000, int), detail=g("detail", "clean"),
                 view=g("view", "interactive"), refresh=num("refresh", 0, 0, 600, int),
                 horizon=num("horizon", 20, 5, 200, int),
+                fcast=("off" if g("fcast", "on") == "off" else "on"),
                 signals=(g("signals", "normal") if g("signals", "normal") in ("off", "sensitive", "normal", "strict") else "normal"),
                 gift=num("gift", 0.0, 0.0, 10000000.0, float), gift_prev=num("gift_prev", 0.0, 0.0, 10000000.0, float),
                 capital=num("capital", 100000, 1000, 100000000, int),
@@ -1100,67 +1136,117 @@ CHART_JS = r"""
 (function(){
  var gd=document.getElementById('chart');
  if(!gd||!window.Plotly){return;}
- var INIT=__INIT__, MAXX='__MAXX__', KEY='view:'+__KEY__, busy=false, restored=false;
+ var INIT=__INIT__, FUT=__FUT__, KEY='view:'+__KEY__, busy=false, restored=false, GRID=null, NBARS=0;
  function key(s){return String(s).replace('T',' ').slice(0,19);}
  function ms(s){return Date.parse(key(s).replace(' ','T'));}
  function f2(n){return (n<10?'0':'')+n;}
  function str(m){var d=new Date(m);return d.getFullYear()+'-'+f2(d.getMonth()+1)+'-'+f2(d.getDate())+' '+f2(d.getHours())+':'+f2(d.getMinutes())+':'+f2(d.getSeconds());}
  function traces(){return gd._fullData||gd.data||[];}
- function xr(){var r=gd._fullLayout.xaxis.range;return [ms(r[0]),ms(r[1])];}
- function bounds(){
+ function grid(){
+  if(GRID){return GRID;}
   var t=traces().filter(function(q){return q.type==='candlestick';})[0];
-  if(!t||!t.x||!t.x.length){return null;}
-  var n=t.x.length,a=ms(t.x[0]),b=ms(t.x[n-1]);
-  var step=n>1?Math.max(ms(t.x[n-1])-ms(t.x[n-2]),60000):60000;
-  return {min:a,max:ms(MAXX),last:b,step:step};}
- function fit(){
-  if(!gd._fullLayout){return;}
-  var r=gd._fullLayout.xaxis.range,lo=key(r[0]),hi=key(r[1]),box={};
+  if(!t||!t.x||t.x.length<2){return null;}
+  var g=[],i;for(i=0;i<t.x.length;i++){g.push(ms(t.x[i]));}
+  NBARS=g.length;for(i=0;i<FUT.length;i++){g.push(ms(FUT[i]));}
+  GRID=g;return g;}
+ function idxOf(v){var g=GRID,n=g.length,lo=0,hi=n-1;
+  if(v<=g[0]){return (v-g[0])/Math.max(g[1]-g[0],1);}
+  if(v>=g[n-1]){return (n-1)+(v-g[n-1])/Math.max(g[n-1]-g[n-2],1);}
+  while(hi-lo>1){var mid=(lo+hi)>>1;if(g[mid]<=v){lo=mid;}else{hi=mid;}}
+  return lo+(v-g[lo])/Math.max(g[lo+1]-g[lo],1);}
+ function timeOf(x){var g=GRID,n=g.length;
+  if(x<=0){return g[0]+x*Math.max(g[1]-g[0],1);}
+  if(x>=n-1){return g[n-1]+(x-(n-1))*Math.max(g[n-1]-g[n-2],1);}
+  var i=Math.floor(x);return g[i]+(x-i)*(g[i+1]-g[i]);}
+ function xr(){var r=gd._fullLayout.xaxis.range;return [idxOf(ms(r[0])),idxOf(ms(r[1]))];}
+ function maxI(){return GRID.length-1;}
+ function yFor(lo,hi){
+  var box={};
   traces().forEach(function(t){
    if(!t.x||t.name==='RSI'||t.mode==='markers'){return;}
-   var ax=t.yaxis||'y',arr1,arr2;
-   if(t.type==='candlestick'){arr1=t.low;arr2=t.high;}else{arr1=t.y;arr2=t.y;}
-   if(!arr1){return;}
+   var ax=t.yaxis||'y',a1,a2;
+   if(t.type==='candlestick'){a1=t.low;a2=t.high;}else{a1=t.y;a2=t.y;}
+   if(!a1){return;}
    var b=box[ax]=box[ax]||[Infinity,-Infinity];
    for(var i=0;i<t.x.length;i++){
     var k=key(t.x[i]);if(k<lo||k>hi){continue;}
-    var a=arr1[i],c=arr2[i];
+    var a=a1[i],c=a2[i];
     if(a!=null&&isFinite(a)&&a<b[0]){b[0]=a;}
     if(c!=null&&isFinite(c)&&c>b[1]){b[1]=c;}
-    if(t.type==='bar'){if(0<b[0]){b[0]=0;}}
+    if(t.type==='bar'&&b[0]>0){b[0]=0;}
    }});
-  var upd={};
+  var u={};
   Object.keys(box).forEach(function(ax){
    var b=box[ax];if(!isFinite(b[0])||!isFinite(b[1])){return;}
-   var span=(b[1]-b[0])||Math.abs(b[1])*0.01||1,name='yaxis'+ax.slice(1);
-   var low=b[0]<0||ax==='y'||ax==='y3'?b[0]-span*0.08:0;
-   upd[name+'.range']=[low,b[1]+span*0.08];
+   var span=(b[1]-b[0])||Math.abs(b[1])*0.01||1;
+   var low=(b[0]<0||ax==='y'||ax==='y3')?b[0]-span*0.08:0;
+   u['yaxis'+ax.slice(1)+'.range']=[low,b[1]+span*0.08];
   });
-  if(Object.keys(upd).length){busy=true;Plotly.relayout(gd,upd).then(function(){busy=false;},function(){busy=false;});}
- }
- function setX(a,b){Plotly.relayout(gd,{'xaxis.range':[str(a),str(b)]}).then(fit);}
- window.zoomBy=function(f){var r=xr(),B=bounds();if(!B){return;}
-  var span=Math.min(Math.max((r[1]-r[0])*f,B.step*8),B.max-B.min),right=Math.min(r[1],B.max),left=right-span;
-  if(left<B.min){left=B.min;right=left+span;}setX(left,right);};
- window.panBy=function(d){var r=xr(),B=bounds();if(!B){return;}
-  var s=(r[1]-r[0])*d,a=r[0]+s,b=r[1]+s;
-  if(b>B.max){a-=b-B.max;b=B.max;}if(a<B.min){b+=B.min-a;a=B.min;}setX(a,b);};
- function save(){try{var r=xr(),B=bounds();if(!B){return;}
-   localStorage.setItem(KEY,JSON.stringify({span:r[1]-r[0],off:r[1]-B.last,t:Date.now()}));}catch(e){}}
- function restore(){try{var s=JSON.parse(localStorage.getItem(KEY)||'null'),B=bounds();
-   if(!s||!B||Date.now()-s.t>6*3600*1000){return false;}
-   var right=B.last+s.off,left=right-s.span;if(!isFinite(left)||!isFinite(right)||left>=right){return false;}
-   setX(left,right);return true;}catch(e){return false;}}
- window.resetX=function(){try{localStorage.removeItem(KEY);}catch(e){}setX(ms(INIT[0]),ms(INIT[1]));};
- window.allX=function(){var B=bounds();if(B){setX(B.min,ms(INIT[1]));}};
+  return u;}
+ function done(){busy=false;}
+ function fit(){
+  if(!gd._fullLayout){return;}
+  var r=gd._fullLayout.xaxis.range,u=yFor(key(r[0]),key(r[1]));
+  if(Object.keys(u).length){busy=true;Plotly.relayout(gd,u).then(done,done);}}
+ function save(){try{var r=xr();
+   localStorage.setItem(KEY,JSON.stringify({span:r[1]-r[0],off:r[1]-(NBARS-1),t:Date.now()}));}catch(e){}}
+ function setXY(A,B){var u=yFor(A,B);u['xaxis.range']=[A,B];busy=true;
+  Plotly.relayout(gd,u).then(function(){busy=false;save();},done);}
+ function setIdx(a,b){if(!grid()){return;}setXY(str(timeOf(a)),str(timeOf(b)));}
+ function clampWin(a,b){var M=maxI(),span=Math.min(b-a,M);
+  if(a<0){a=0;b=span;}if(b>M){b=M;a=M-span;}if(a<0){a=0;}return [a,b];}
+ function restore(){try{var s=JSON.parse(localStorage.getItem(KEY)||'null');
+   if(!s||!grid()||Date.now()-s.t>6*3600*1000){return false;}
+   var right=(NBARS-1)+s.off,left=right-s.span;
+   if(!isFinite(left)||!isFinite(right)||left>=right||right>maxI()){return false;}
+   setIdx(left,right);return true;}catch(e){return false;}}
+ window.zoomBy=function(f){if(!grid()){return;}var r=xr(),
+   span=Math.min(Math.max((r[1]-r[0])*f,10),maxI()),right=Math.min(r[1],maxI());
+  var w=clampWin(right-span,right);setIdx(w[0],w[1]);};
+ window.panBy=function(d){if(!grid()){return;}var r=xr(),s=(r[1]-r[0])*d,w=clampWin(r[0]+s,r[1]+s);setIdx(w[0],w[1]);};
+ window.resetX=function(){try{localStorage.removeItem(KEY);}catch(e){}setXY(INIT[0],INIT[1]);};
+ window.allX=function(){if(!grid()){return;}setIdx(0,idxOf(ms(INIT[1])));};
  gd.on&&gd.on('plotly_relayout',function(e){
-  if(busy||!e){return;}
+  if(busy||!e||!grid()){return;}
   for(var k in e){if(k.indexOf('xaxis')===0){
-   var r=xr(),B=bounds();
-   if(B&&(r[0]>B.max||r[1]<B.min)){window.resetX();return;}
+   var r=xr();if(r[0]>maxI()||r[1]<0){window.resetX();return;}
    save();fit();return;}}});
+ /* gestures: one finger drags sideways, two fingers pinch; vertical swipes still scroll the page */
+ gd.style.touchAction='pan-y';gd.style.userSelect='none';
+ var ptr={},G=null,want=null,raf=0,inflight=false;
+ function pbox(){var a=gd._fullLayout.xaxis,rc=gd.getBoundingClientRect();return {left:rc.left+a._offset,len:Math.max(a._length,1)};}
+ function pts(){return Object.keys(ptr).map(function(k){return ptr[k];});}
+ function dist(){var p=pts();return p.length<2?0:Math.hypot(p[0].x-p[1].x,p[0].y-p[1].y);}
+ function startG(){
+  if(!grid()||!gd._fullLayout){G=null;return;}
+  var p=pts(),r=xr(),b=pbox();
+  if(p.length===1){G={mode:'pan',x0:p[0].x,r:r,b:b};}
+  else if(p.length>=2){var mx=(p[0].x+p[1].x)/2;
+   G={mode:'pinch',d0:Math.max(dist(),1),r:r,b:b,f:Math.min(1,Math.max(0,(mx-b.left)/b.len))};}
+  else{G=null;}}
+ function flush(){raf=0;
+  if(!want){return;}
+  if(inflight){raf=requestAnimationFrame(flush);return;}
+  var w=want;want=null;inflight=true;busy=true;
+  var A=str(timeOf(w[0])),B=str(timeOf(w[1])),u=yFor(A,B);u['xaxis.range']=[A,B];
+  Plotly.relayout(gd,u).then(function(){inflight=false;},function(){inflight=false;});}
+ function queue(a,b){want=clampWin(a,b);if(!raf){raf=requestAnimationFrame(flush);}}
+ gd.addEventListener('pointerdown',function(e){ptr[e.pointerId]={x:e.clientX,y:e.clientY};
+  try{gd.setPointerCapture(e.pointerId);}catch(x){}startG();});
+ gd.addEventListener('pointermove',function(e){
+  if(!ptr[e.pointerId]||!G){return;}
+  ptr[e.pointerId]={x:e.clientX,y:e.clientY};
+  var n=Object.keys(ptr).length,span=G.r[1]-G.r[0];
+  if(G.mode==='pan'&&n===1){var sh=-((e.clientX-G.x0)/G.b.len)*span;queue(G.r[0]+sh,G.r[1]+sh);}
+  else if(G.mode==='pinch'&&n>=2){
+   var ns=Math.min(Math.max(span/(dist()/G.d0),10),maxI()),left=G.r[0]+G.f*span-G.f*ns;queue(left,left+ns);}});
+ function endP(e){delete ptr[e.pointerId];
+  if(Object.keys(ptr).length===0){G=null;if(want){flush();}
+   setTimeout(function(){busy=false;save();fit();},80);}
+  else{startG();}}
+ gd.addEventListener('pointerup',endP);gd.addEventListener('pointercancel',endP);
  var tries=0;(function again(){
-  if(gd._fullLayout){if(!restored){restored=true;if(restore()){return;}}fit();}
+  if(gd._fullLayout&&grid()){if(!restored){restored=true;if(restore()){return;}}fit();}
   if(++tries<6){setTimeout(again,500);}})();
 })();
 """
@@ -1176,7 +1262,7 @@ def sel(name, choices, cur, auto=True):
 
 
 def controls(p):
-    base = {k: p[k] for k in ("symbol", "interval", "period", "bars", "detail", "view", "refresh", "horizon", "signals", "gift", "gift_prev", "capital", "risk")}
+    base = {k: p[k] for k in ("symbol", "interval", "period", "bars", "detail", "view", "refresh", "horizon", "signals", "fcast", "gift", "gift_prev", "capital", "risk")}
 
     def link(**ch):
         d = dict(base); d.update(ch)
@@ -1204,6 +1290,7 @@ def controls(p):
 <label>Chart{sel('view', [('interactive', 'Interactive'), ('static', 'Static (easy scroll)')], p['view'])}</label>
 <label>Auto-refresh{sel('refresh', [(0, 'Off'), (30, '30 s'), (60, '1 min'), (120, '2 min')], p['refresh'])}</label>
 <label>Forecast bars{sel('horizon', [10, 20, 50, 100], p['horizon'])}</label>
+<label>Forecast candles{sel('fcast', [('on', 'On'), ('off', 'Off')], p['fcast'])}</label>
 <label>Buy/Sell signals{sel('signals', [('normal', 'Normal'), ('strict', 'Strict'), ('sensitive', 'Sensitive'), ('off', 'Off')], p['signals'])}</label>
 <label>GIFT Nifty<input name="gift" value="{p['gift']:g}" size="8"></label>
 <label>GIFT prev close<input name="gift_prev" value="{p['gift_prev']:g}" size="8"></label>
@@ -1254,9 +1341,13 @@ def build_parts(p, swing_n=5):
     qty = int((p["capital"] * p["risk"] / 100) / plan["risk"]) if plan["risk"] > 0 else 0
 
     interactive = p["view"] != "static"
-    fig, init, maxx = build_chart(df, sh, sl, obs, fvgs, events, liq_up, liq_dn, plan, p["interval"],
+    try:
+        mc = monte_carlo(df, plan, liq_up, liq_dn, p["horizon"])
+    except Exception:
+        mc = None
+    fig, init, futs = build_chart(df, sh, sl, obs, fvgs, events, liq_up, liq_dn, plan, p["interval"],
                             p["bars"], p["detail"] != "full", interactive, market_of(p["symbol"]),
-                            p["gift"] if p["symbol"] == "^NSEI" else 0.0, sigs)
+                            p["gift"] if p["symbol"] == "^NSEI" else 0.0, sigs, mc, p["fcast"] == "on")
     config = {"displaylogo": False, "doubleClick": False, "scrollZoom": interactive,
               "staticPlot": not interactive, "displayModeBar": False}
     chart = fig.to_html(full_html=False, include_plotlyjs="cdn", config=config, div_id="chart")
@@ -1268,7 +1359,7 @@ def build_parts(p, swing_n=5):
                  '<button type="button" onclick="panBy(0.4)">Newer ▶</button>'
                  '<button type="button" onclick="resetX()">Reset</button>'
                  '<button type="button" onclick="allX()">All data</button></div>')
-        chart += "<script>" + CHART_JS.replace("__INIT__", json.dumps(init)).replace("__MAXX__", maxx).replace("__KEY__", json.dumps(f"{p['symbol']}|{p['interval']}|{p['period']}|{p['bars']}")) + "</script>"
+        chart += "<script>" + CHART_JS.replace("__INIT__", json.dumps(init)).replace("__FUT__", json.dumps(futs)).replace("__KEY__", json.dumps(f"{p['symbol']}|{p['interval']}|{p['period']}|{p['bars']}")) + "</script>"
 
     plan_rows = [["Entry (last close)", fmt(plan["entry"])], ["Stop-loss", fmt(plan["sl"])],
                  ["Target 1 (1.5R)", fmt(plan["t1"])], ["Target 2 (2.5R)", fmt(plan["t2"])],
@@ -1293,7 +1384,7 @@ def build_parts(p, swing_n=5):
     except Exception as e:
         signal_box, signal_stats_html = "", f"<div>Could not compute signals: {_html.escape(str(e))}</div>"
     try:
-        forecast_html = forecast_section(p, df, plan, liq_up, liq_dn)
+        forecast_html = forecast_section(p, df, plan, liq_up, liq_dn, mc)
     except Exception as e:
         forecast_html = f"<h2>Forecast</h2><div>Could not compute the forecast: {_html.escape(str(e))}</div>"
     top = f"""<div class="big"><b>{_html.escape(p['symbol'])}</b> {price:,.2f} ({chg:+.2f}%) | RSI {r.RSI:.0f} | Bias {bias:+d} ({bias_txt})</div>
