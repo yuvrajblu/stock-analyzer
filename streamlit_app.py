@@ -13,8 +13,25 @@ st.set_page_config(page_title="Indian Stock Analyzer", layout="wide",
 st.markdown("<style>.block-container{padding-top:1.2rem}</style>", unsafe_allow_html=True)
 st.title("Indian Stock Analyzer")
 
-section = st.radio("Section", ["Stock analysis", "Sector analysis"], horizontal=True,
+section = st.radio("Section", ["Stock analysis", "Sector analysis", "Global markets"], horizontal=True,
                    label_visibility="collapsed")
+
+with st.expander("GIFT Nifty level (optional, type it from your broker app)"):
+    g1, g2 = st.columns(2)
+    gift = g1.number_input("GIFT Nifty now", min_value=0.0, value=0.0, step=1.0, format="%.2f")
+    gift_prev = g2.number_input("GIFT Nifty previous close", min_value=0.0, value=0.0, step=1.0, format="%.2f")
+    st.caption("Shown as a key level on the Nifty 50 chart and used for the expected opening gap in Global markets.")
+
+if section == "Global markets":
+    if st.button("Refresh data"):
+        A._global_cache.clear()
+    with st.spinner("Loading global markets (10-20 seconds the first time)..."):
+        gdata = A.global_data_cached()
+    if gdata is None:
+        st.error("Could not load global data right now. Wait a minute and press Refresh data.")
+    else:
+        components.html(A.embed_page(A.global_html(gdata, gift, gift_prev)), height=1700, scrolling=True)
+    st.stop()
 if section == "Sector analysis":
     c1, c2 = st.columns([4, 1])
     with c1:
@@ -31,14 +48,11 @@ if section == "Sector analysis":
     st.stop()
 
 # ---------------------------------------------------------------- controls
-names = [n for n, _ in A.SYMS] + ["Other"]
-c1, c2 = st.columns([3, 2])
-with c1:
-    pick = st.radio("Stock", names, horizontal=True)
-with c2:
-    custom = st.text_input("Other symbol (e.g. TATAMOTORS.NS)", "TATAMOTORS.NS",
-                           disabled=(pick != "Other"))
-symbol = custom.strip() if pick == "Other" else dict(A.SYMS)[pick]
+names = [n for n, _ in A.SYMS]
+pick = st.radio("Stock", names, horizontal=True)
+custom = st.text_input("Or type any symbol here (e.g. TATAMOTORS, ZOMATO.NS, ^GSPC, GC=F) and press Enter",
+                       value="", placeholder="Leave empty to use the buttons above")
+symbol = custom.strip() if custom.strip() else dict(A.SYMS)[pick]
 
 interval = st.radio("Candle interval", A.INTERVALS, index=2, horizontal=True)
 periods = A.PERIODS[interval]
@@ -63,7 +77,7 @@ with st.expander("More settings"):
 
 q = {"symbol": [symbol], "interval": [interval], "period": [period], "bars": [str(bars)],
      "detail": [detail], "view": [view], "refresh": [str(refresh)],
-     "horizon": [str(horizon)], "capital": [str(capital)], "risk": [str(risk)]}
+     "horizon": [str(horizon)], "gift": [str(gift)], "gift_prev": [str(gift_prev)], "capital": [str(capital)], "risk": [str(risk)]}
 p = A.parse_params(q)
 
 

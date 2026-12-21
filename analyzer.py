@@ -39,7 +39,7 @@ def parse_chart(js) -> pd.DataFrame:
     return df[~df.index.duplicated(keep="last")]
 
 
-VERSION = "build 8"
+VERSION = "build 9"
 FALLBACK_RANGE = {"7d": "5d", "60d": "1mo"}
 LAST_ERR = ""
 
@@ -311,7 +311,16 @@ def structure_events(df, sh, sl, n):
     return events
 
 
-def future_times(index, interval, k):
+INDIAN_INDEXES = ("^NSEI", "^NSEBANK", "^BSESN", "^INDIAVIX")
+
+
+def market_of(symbol):
+    if symbol.endswith((".NS", ".BO")) or symbol in INDIAN_INDEXES or symbol.startswith("^CNX"):
+        return "nse"
+    return "crypto" if symbol.endswith("-USD") else "world"
+
+
+def future_times(index, interval, k, market="nse"):
     """Next k bar times in trading time (skips weekends and after-hours), used for right-hand padding."""
     last, out = index[-1], []
     if interval == "1wk":
@@ -320,13 +329,16 @@ def future_times(index, interval, k):
         t = last
         while len(out) < k:
             t = t + pd.Timedelta(days=1)
-            if t.weekday() < 5:
+            if t.weekday() < 5 or market == "crypto":
                 out.append(t)
         return out
     step = pd.Timedelta(minutes={"1m": 1, "5m": 5, "15m": 15, "30m": 30, "1h": 60}[interval])
     t = last
     while len(out) < k:
         t = t + step
+        if market != "nse":
+            out.append(t)
+            continue
         mm = t.hour * 60 + t.minute
         if t.weekday() >= 5 or mm < 555 or mm >= 930:      # outside 09:15-15:30 Mon-Fri
             d = t.normalize()
@@ -340,7 +352,7 @@ def future_times(index, interval, k):
 
 
 def build_chart(df, sh, sl, obs, fvgs, events, liq_up, liq_dn, plan, interval,
-                bars=150, clean=True, interactive=True):
+                bars=150, clean=True, interactive=True, market="nse", gift=0.0):
     """df = ALL bars (so you can zoom out / pan back); the first view shows the last `bars`."""
     intraday = interval not in ("1d", "1wk")
     wi = max(0, len(df) - bars)
@@ -442,12 +454,16 @@ def build_chart(df, sh, sl, obs, fvgs, events, liq_up, liq_dn, plan, interval,
     fig.add_trace(go.Scatter(x=df.index, y=df.MACD_SIG, name="Signal",
                              line=dict(color="#f59e0b", width=1.4)), row=r_macd, col=1)
 
-    rb = [] if interval == "1wk" else [dict(bounds=["sat", "mon"])]
-    if intraday:
+    rb = [] if (interval == "1wk" or market == "crypto") else [dict(bounds=["sat", "mon"])]
+    if intraday and market == "nse":
         rb.append(dict(bounds=[15.5, 9.25], pattern="hour"))
+    if gift and lo_v <= gift <= hi_v:
+        fig.add_hline(y=gift, line=dict(color="#f97316", width=1.6, dash="dashdot"),
+                      annotation_text=f"GIFT Nifty {gift:,.0f}", annotation_position="top left",
+                      annotation_font=dict(size=11, color="#fdba74"), row=1, col=1)
     k_init = max(6, int(round(0.15 * len(win))))      # blank bars shown to the right at first
     k_max = max(30, int(round(0.8 * len(win))))       # how far you may drag into the blank area
-    fut = future_times(df.index, interval, k_max)
+    fut = future_times(df.index, interval, k_max, market)
     init = [str(wstart)[:19], str(fut[k_init - 1])[:19]]
     maxx = str(fut[-1])[:19]
     fig.update_xaxes(rangebreaks=rb, rangeslider_visible=False, showgrid=False, range=init)
@@ -743,6 +759,101 @@ def sector_html(df, nifty, note, key="d1"):
         "<p><i>Educational use only. Not investment advice.</i></p>"
 
 
+
+# ---------------------------------------------------------- global markets
+GLOBAL = {
+    "India": [("Nifty 50", "^NSEI"), ("Bank Nifty", "^NSEBANK"), ("Sensex", "^BSESN"), ("India VIX", "^INDIAVIX")],
+    "US": [("S&P 500", "^GSPC"), ("Nasdaq", "^IXIC"), ("Dow Jones", "^DJI"),
+           ("S&P 500 futures", "ES=F"), ("Nasdaq futures", "NQ=F"), ("Dow futures", "YM=F")],
+    "Asia-Pacific": [("Nikkei 225", "^N225"), ("Hang Seng", "^HSI"), ("Shanghai", "000001.SS"),
+                     ("KOSPI", "^KS11"), ("Taiwan", "^TWII"), ("Straits Times", "^STI"), ("ASX 200", "^AXJO")],
+    "Europe": [("FTSE 100", "^FTSE"), ("DAX", "^GDAXI"), ("CAC 40", "^FCHI")],
+    "Commodities, currency, yields": [("Brent crude", "BZ=F"), ("WTI crude", "CL=F"), ("Gold", "GC=F"),
+                                      ("USD/INR", "INR=X"), ("Dollar index", "DX-Y.NYB"), ("US 10Y yield", "^TNX")],
+}
+CUE_SYMBOLS = ["ES=F", "NQ=F", "^N225", "^HSI", "^KS11", "^AXJO"]
+_global_cache = {}
+
+
+def global_data():
+    import concurrent.futures as cf
+    items = [(g, n, s) for g, lst in GLOBAL.items() for n, s in lst]
+
+    def one(it):
+        try:
+            return it, load(it[2], "1d", "3mo")
+        except Exception:
+            return it, None
+    with cf.ThreadPoolExecutor(max_workers=6) as ex:
+        res = list(ex.map(one, items))
+    rows = []
+    for (g, n, s), d in res:
+        if d is None or len(d) < 3:
+            continue
+        rows.append(dict(group=g, name=n, symbol=s, last=float(d.Close.iloc[-1]),
+                         asof=str(d.index[-1])[:10], **_changes(d.Close.values)))
+    return pd.DataFrame(rows) if rows else None
+
+
+def global_data_cached(ttl=300):
+    now = time.time()
+    if "v" in _global_cache and now - _global_cache["t"] < ttl:
+        return _global_cache["v"]
+    v = global_data()
+    if v is not None:
+        _global_cache.update(t=now, v=v)
+    return v
+
+
+def gift_outlook(nifty_close, gift, gift_prev):
+    """Expected Nifty opening gap from GIFT Nifty. Uses GIFT's own change when its previous close is known."""
+    if not gift or not nifty_close:
+        return None
+    if gift_prev:
+        delta, basis = gift - gift_prev, "GIFT Nifty change vs its own previous close"
+    else:
+        delta, basis = gift - nifty_close, "GIFT Nifty vs Nifty spot close (includes the futures premium, so it can overstate the gap)"
+    lab = "Gap-up open likely" if delta > 50 else "Gap-down open likely" if delta < -50 else "Flat open likely"
+    return dict(delta=delta, pct=delta / nifty_close * 100, label=lab, basis=basis, expected=nifty_close + delta)
+
+
+def global_html(df, gift=0.0, gift_prev=0.0):
+    cls = lambda v: "pos" if v >= 0 else "neg"
+    fmtp = lambda v: "-" if v != v else f"<span class='{cls(v)}'>{v:+.2f}%</span>"
+    cue = df[df.symbol.isin(CUE_SYMBOLS)]
+    parts = []
+    if len(cue):
+        m = float(cue.d1.mean())
+        lab = ("Positive" if m > 0.5 else "Mildly positive" if m > 0.15 else
+               "Negative" if m < -0.5 else "Mildly negative" if m < -0.15 else "Flat / mixed")
+        parts.append(f"<div class='big'>Global cue: {lab} <span class='{cls(m)}'>({m:+.2f}% average)</span></div>"
+                     f"<div style='color:#9ca3af'>Average 1-day move of US futures, Nikkei, Hang Seng, KOSPI and ASX 200 "
+                     f"({len(cue)} of {len(CUE_SYMBOLS)} available). Indices from closed markets show their last session.</div>")
+    nrow = df[df.symbol == "^NSEI"]
+    nclose = float(nrow["last"].iloc[0]) if len(nrow) else 0.0
+    go_ = gift_outlook(nclose, gift, gift_prev)
+    if go_:
+        parts.append(f"<h2>GIFT Nifty</h2><div class='big'>{go_['label']}: <span class='{cls(go_['delta'])}'>"
+                     f"{go_['delta']:+,.1f} points ({go_['pct']:+.2f}%)</span></div>"
+                     f"<div>Latest Nifty close {nclose:,.2f}. Indicative open about <b>{go_['expected']:,.0f}</b>.</div>"
+                     f"<div style='color:#9ca3af'>Basis: {go_['basis']}. GIFT Nifty level entered: {gift:,.2f}"
+                     f"{f', previous close {gift_prev:,.2f}' if gift_prev else ''}. Rule of thumb: more than 50 points is a gap.</div>")
+    else:
+        parts.append("<h2>GIFT Nifty</h2><div style='color:#9ca3af'>Enter the GIFT Nifty level (and its previous close) "
+                     "from your broker app in the box at the top to see the expected opening gap. "
+                     "The level is also drawn on the Nifty 50 chart.</div>")
+    for g in GLOBAL:
+        sub = df[df.group == g]
+        if sub.empty:
+            continue
+        rows = "".join(f"<tr><td>{r['name']}</td><td>{r['last']:,.2f}</td><td>{fmtp(r['d1'])}</td>"
+                       f"<td>{fmtp(r['w1'])}</td><td>{fmtp(r['m1'])}</td><td>{r['asof']}</td></tr>" for _, r in sub.iterrows())
+        parts.append(f"<h3>{g}</h3><table><tr><th>Market</th><th>Level</th><th>1 Day</th><th>1 Week</th><th>1 Month</th>"
+                     f"<th>Session</th></tr>{rows}</table>")
+    style = "<style>.pos{color:#4ade80}.neg{color:#f87171}</style>"
+    return style + "".join(parts) + "<p><i>Data from Yahoo Finance, may be delayed. Educational use only.</i></p>"
+
+
 # ----------------------------------------------------------- page + controls
 SYMS = [("Nifty 50", "^NSEI"), ("Bank Nifty", "^NSEBANK"), ("Reliance", "RELIANCE.NS"),
         ("TCS", "TCS.NS"), ("HDFC Bank", "HDFCBANK.NS"), ("Infosys", "INFY.NS"), ("SBI", "SBIN.NS")]
@@ -774,7 +885,7 @@ def cached_load(symbol, interval, period):
 def parse_params(q):
     g = lambda k, d: ((q.get(k) or [d])[0] or d).strip()
     symbol = g("symbol", "^NSEI").upper()
-    if "." not in symbol and not symbol.startswith("^") and "=" not in symbol:
+    if not any(ch in symbol for ch in ".^=") and not symbol.endswith("-USD"):
         symbol += ".NS"
     interval = g("interval", "15m")
     if interval not in INTERVALS:
@@ -792,6 +903,7 @@ def parse_params(q):
                 bars=num("bars", 150, 20, 2000, int), detail=g("detail", "clean"),
                 view=g("view", "interactive"), refresh=num("refresh", 0, 0, 600, int),
                 horizon=num("horizon", 20, 5, 200, int),
+                gift=num("gift", 0.0, 0.0, 10000000.0, float), gift_prev=num("gift_prev", 0.0, 0.0, 10000000.0, float),
                 capital=num("capital", 100000, 1000, 100000000, int),
                 risk=num("risk", 1.0, 0.1, 5.0, float))
 
@@ -908,7 +1020,7 @@ def sel(name, choices, cur, auto=True):
 
 
 def controls(p):
-    base = {k: p[k] for k in ("symbol", "interval", "period", "bars", "detail", "view", "refresh", "horizon", "capital", "risk")}
+    base = {k: p[k] for k in ("symbol", "interval", "period", "bars", "detail", "view", "refresh", "horizon", "gift", "gift_prev", "capital", "risk")}
 
     def link(**ch):
         d = dict(base); d.update(ch)
@@ -922,7 +1034,8 @@ def controls(p):
     ci = chips([(i, i) for i in INTERVALS], p["interval"], "interval")
     cp = chips(PERIODS[p["interval"]], p["period"], "period")
     cs = chips([(sy, nm) for nm, sy in SYMS], p["symbol"], "symbol")
-    return f"""<div class="chips"><a href="/sectors" onclick="return nav(this)">Sector analysis</a></div>
+    return f"""<div class="chips"><a href="/sectors" onclick="return nav(this)">Sector analysis</a>
+<a href="/global" onclick="return nav(this)">Global markets</a></div>
 <div class="chips"><b>Candle</b>{ci}</div>
 <div class="chips"><b>Period</b>{cp}</div>
 <div class="chips"><b>Stock</b>{cs}</div>
@@ -935,6 +1048,8 @@ def controls(p):
 <label>Chart{sel('view', [('interactive', 'Interactive'), ('static', 'Static (easy scroll)')], p['view'])}</label>
 <label>Auto-refresh{sel('refresh', [(0, 'Off'), (30, '30 s'), (60, '1 min'), (120, '2 min')], p['refresh'])}</label>
 <label>Forecast bars{sel('horizon', [10, 20, 50, 100], p['horizon'])}</label>
+<label>GIFT Nifty<input name="gift" value="{p['gift']:g}" size="8"></label>
+<label>GIFT prev close<input name="gift_prev" value="{p['gift_prev']:g}" size="8"></label>
 <label>Capital Rs<input name="capital" value="{p['capital']}" size="8"></label>
 <label>Risk %{sel('risk', [0.5, 1.0, 2.0], p['risk'])}</label>
 <button type="submit">Update</button></form>"""
@@ -980,7 +1095,8 @@ def build_parts(p, swing_n=5):
 
     interactive = p["view"] != "static"
     fig, init, maxx = build_chart(df, sh, sl, obs, fvgs, events, liq_up, liq_dn, plan, p["interval"],
-                            p["bars"], p["detail"] != "full", interactive)
+                            p["bars"], p["detail"] != "full", interactive, market_of(p["symbol"]),
+                            p["gift"] if p["symbol"] == "^NSEI" else 0.0)
     config = {"displaylogo": False, "doubleClick": False, "scrollZoom": interactive,
               "staticPlot": not interactive, "displayModeBar": False}
     chart = fig.to_html(full_html=False, include_plotlyjs="cdn", config=config, div_id="chart")
@@ -1079,6 +1195,17 @@ def make_handler():
             u = urlparse(self.path)
             if u.path == "/ping":
                 return self._send(200, b"ok", "text/plain")
+            if u.path == "/global":
+                p = parse_params(parse_qs(u.query))
+                data = global_data_cached()
+                inner = (global_html(data, p["gift"], p["gift_prev"]) if data is not None
+                         else "<p>Could not load global data. Try again in a minute.</p>")
+                form = (f'<form method="get" action="/global" onsubmit="return goForm(this)">'
+                        f'<label>GIFT Nifty<input name="gift" value="{p["gift"]:g}" size="9"></label>'
+                        f'<label>GIFT prev close<input name="gift_prev" value="{p["gift_prev"]:g}" size="9"></label>'
+                        f'<button type="submit">Update</button></form>')
+                body = '<div class="chips"><a href="/" onclick="return nav(this)">Back to stock analysis</a></div>' + form + inner
+                return self._send(200, page(body, p).encode("utf-8"))
             if u.path == "/sectors":
                 q = parse_qs(u.query)
                 key = (q.get("period") or ["d1"])[0]
