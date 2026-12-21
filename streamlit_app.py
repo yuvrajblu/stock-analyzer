@@ -62,12 +62,14 @@ period = st.radio("Time period (longest available history is the last option)", 
                   format_func=dict(periods).get, horizontal=True, key=f"period_{interval}")
 
 with st.expander("More settings"):
-    m1, m2, m3 = st.columns(3)
+    m1, m2, m3, m4 = st.columns(4)
     bars = m1.selectbox("Bars in first view", [40, 80, 150, 300, 500, 1000], index=2)
     detail = m2.selectbox("Detail", ["clean", "full"],
                           format_func=lambda v: "Clean" if v == "clean" else "Full")
     view = m3.selectbox("Chart", ["interactive", "static"],
                         format_func=lambda v: "Interactive" if v == "interactive" else "Static")
+    signals = m4.selectbox("Buy/Sell signals", ["normal", "strict", "sensitive", "off"],
+                           format_func=lambda v: v.capitalize())
     n1, n2, n3, n4 = st.columns(4)
     refresh = n1.selectbox("Auto-refresh", [0, 30, 60, 120],
                            format_func=lambda v: "Off" if v == 0 else f"{v} s")
@@ -77,7 +79,7 @@ with st.expander("More settings"):
 
 q = {"symbol": [symbol], "interval": [interval], "period": [period], "bars": [str(bars)],
      "detail": [detail], "view": [view], "refresh": [str(refresh)],
-     "horizon": [str(horizon)], "gift": [str(gift)], "gift_prev": [str(gift_prev)], "capital": [str(capital)], "risk": [str(risk)]}
+     "horizon": [str(horizon)], "signals": [signals], "gift": [str(gift)], "gift_prev": [str(gift_prev)], "capital": [str(capital)], "risk": [str(risk)]}
 p = A.parse_params(q)
 
 

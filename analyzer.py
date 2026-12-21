@@ -39,7 +39,7 @@ def parse_chart(js) -> pd.DataFrame:
     return df[~df.index.duplicated(keep="last")]
 
 
-VERSION = "build 9"
+VERSION = "build 10"
 FALLBACK_RANGE = {"7d": "5d", "60d": "1mo"}
 LAST_ERR = ""
 
@@ -352,7 +352,7 @@ def future_times(index, interval, k, market="nse"):
 
 
 def build_chart(df, sh, sl, obs, fvgs, events, liq_up, liq_dn, plan, interval,
-                bars=150, clean=True, interactive=True, market="nse", gift=0.0):
+                bars=150, clean=True, interactive=True, market="nse", gift=0.0, sigs=None):
     """df = ALL bars (so you can zoom out / pan back); the first view shows the last `bars`."""
     intraday = interval not in ("1d", "1wk")
     wi = max(0, len(df) - bars)
@@ -423,6 +423,26 @@ def build_chart(df, sh, sl, obs, fvgs, events, liq_up, liq_dn, plan, interval,
                              marker=dict(symbol="triangle-down", size=9, color="#ef4444")), row=1, col=1)
     fig.add_trace(go.Scatter(x=slv.index, y=slv.values, mode="markers", showlegend=False,
                              marker=dict(symbol="triangle-up", size=9, color="#22c55e")), row=1, col=1)
+
+    if sigs:
+        atr_v = df.ATR.values
+        for side, sym_, col, nm in (("buy", "triangle-up", "#22c55e", "Buy signal"), ("sell", "triangle-down", "#ef4444", "Sell signal")):
+            sel_ = [x for x in sigs if x["side"] == side]
+            if not sel_:
+                continue
+            xs = [df.index[x["i"]] for x in sel_]
+            off = [0.7 * atr_v[x["i"]] if np.isfinite(atr_v[x["i"]]) else 0 for x in sel_]
+            ys = [(df.Low.values[x["i"]] - o) if side == "buy" else (df.High.values[x["i"]] + o) for x, o in zip(sel_, off)]
+            fig.add_trace(go.Scatter(x=xs, y=ys, mode="markers", name=nm,
+                                     marker=dict(symbol=sym_, size=15, color=col, line=dict(color="white", width=1)),
+                                     hovertext=[f"{nm.split()[0].upper()} (score {x['score']:+.0f}): " + ", ".join(x["why"]) for x in sel_],
+                                     hoverinfo="text"), row=1, col=1)
+        for x in [q for q in sigs if q["i"] >= wi][-(3 if clean else 10):]:
+            b_ = x["side"] == "buy"
+            o_ = 0.7 * atr_v[x["i"]] if np.isfinite(atr_v[x["i"]]) else 0
+            fig.add_annotation(x=df.index[x["i"]], y=(df.Low.values[x["i"]] - o_) if b_ else (df.High.values[x["i"]] + o_),
+                               text="<b>BUY</b>" if b_ else "<b>SELL</b>", showarrow=False, yshift=-20 if b_ else 20,
+                               font=dict(size=12, color="#4ade80" if b_ else "#f87171"), row=1, col=1)
 
     for key, color, dash, name in (("sl", "#ef4444", "solid", "SL"), ("t1", "#22c55e", "dash", "T1"),
                                    ("t2", "#16a34a", "dash", "T2")):
@@ -854,6 +874,141 @@ def global_html(df, gift=0.0, gift_prev=0.0):
     return style + "".join(parts) + "<p><i>Data from Yahoo Finance, may be delayed. Educational use only.</i></p>"
 
 
+
+# ------------------------------------------------------------ buy / sell signals
+SENS = {"sensitive": 3, "normal": 4, "strict": 5}
+REASON_TEXT = {
+    "trend": ("Price above SMA50", "Price below SMA50"),
+    "ema": ("EMA9 above EMA21", "EMA9 below EMA21"),
+    "macd": ("MACD histogram positive", "MACD histogram negative"),
+    "mcross": ("MACD bullish cross", "MACD bearish cross"),
+    "rsi": ("RSI oversold (below 35)", "RSI overbought (above 65)"),
+    "struct": ("Bullish BOS / CHoCH", "Bearish BOS / CHoCH"),
+    "sweep": ("Sell-side liquidity sweep", "Buy-side liquidity sweep"),
+}
+
+
+def signal_engine(df, sh, sl, events, n, thresh):
+    """Score every bar from past data only. Returns (signals, score, components)."""
+    N = len(df)
+    close, hi, lo = df.Close.values, df.High.values, df.Low.values
+    idx = df.index
+    trend = np.where(df.SMA50.isna(), 0, np.where(df.Close > df.SMA50, 1, -1)).astype(float)
+    ema = np.where(df.EMA9 > df.EMA21, 1, -1).astype(float)
+    mh = np.nan_to_num(df.MACD_H.values)
+    macd = np.where(mh > 0, 1, np.where(mh < 0, -1, 0)).astype(float)
+    m, sg = df.MACD.values, df.MACD_SIG.values
+    mcross = np.zeros(N)
+    mcross[1:] = np.where((m[1:] > sg[1:]) & (m[:-1] <= sg[:-1]), 1, np.where((m[1:] < sg[1:]) & (m[:-1] >= sg[:-1]), -1, 0))
+    rsi = df.RSI.values
+    rs = np.where(np.isnan(rsi), 0, np.where(rsi < 35, 1, np.where(rsi > 65, -1, 0))).astype(float)
+    struct = np.zeros(N)
+    pos = {t: i for i, t in enumerate(idx)}
+    for st_, lv, bt, kind, d in events:
+        i = pos.get(bt)
+        if i is not None:
+            struct[i] += (2 if kind == "CHoCH" else 1) * (1 if d == "bull" else -1)
+    ph = {idx.get_loc(t): v for t, v in sh.items()}
+    pl = {idx.get_loc(t): v for t, v in sl.items()}
+    sweep, last_h, last_l = np.zeros(N), None, None
+    for i in range(N):
+        p = i - n                                   # a swing is only known n bars after it forms
+        if p >= 0:
+            if p in ph: last_h = ph[p]
+            if p in pl: last_l = pl[p]
+        if last_h is not None and hi[i] > last_h and close[i] < last_h: sweep[i] -= 2
+        if last_l is not None and lo[i] < last_l and close[i] > last_l: sweep[i] += 2
+    comps = dict(trend=trend, ema=ema, macd=macd, mcross=mcross, rsi=rs, struct=struct, sweep=sweep)
+    score = sum(comps.values())
+    sigs, last_b, last_s, cd = [], -10 ** 9, -10 ** 9, 6
+
+    def why(i, side):
+        sgn = 1 if side == "buy" else -1
+        return [REASON_TEXT[k][0 if sgn > 0 else 1] for k, a in comps.items() if a[i] * sgn > 0]
+    for i in range(1, N):
+        if score[i] >= thresh and score[i - 1] < thresh and i - last_b >= cd:
+            sigs.append(dict(i=i, side="buy", score=float(score[i]), why=why(i, "buy"))); last_b = i
+        if score[i] <= -thresh and score[i - 1] > -thresh and i - last_s >= cd:
+            sigs.append(dict(i=i, side="sell", score=float(score[i]), why=why(i, "sell"))); last_s = i
+    sigs.sort(key=lambda x: x["i"])
+    return sigs, score, comps
+
+
+def trade_outcomes(df, items, horizon, stop_atr=1.5, rr=1.5):
+    """items = [(bar, 'buy'|'sell')]. Entry at close, stop = stop_atr*ATR, target = rr*risk; tie counts as stop."""
+    n = len(df)
+    close, hi, lo, atr = df.Close.values, df.High.values, df.Low.values, df.ATR.values
+    res = []
+    for i, side in items:
+        if i + horizon >= n or not np.isfinite(atr[i]) or atr[i] <= 0:
+            continue
+        R, e, d = stop_atr * atr[i], close[i], (1 if side == "buy" else -1)
+        hw, lw = hi[i + 1:i + 1 + horizon], lo[i + 1:i + 1 + horizon]
+        th = (hw >= e + d * rr * R) if d == 1 else (lw <= e - rr * R)
+        sh_ = (lw <= e - R) if d == 1 else (hw >= e + R)
+        ti = th.argmax() if th.any() else 10 ** 9
+        si = sh_.argmax() if sh_.any() else 10 ** 9
+        if ti < si: res.append(("W", rr))
+        elif si < 10 ** 9: res.append(("L", -1.0))
+        else: res.append(("N", float(np.clip(d * (close[i + horizon] - e) / R, -1, rr))))
+    return res
+
+
+def signal_sections(p, df, sh, sl, liq_up, liq_dn, sigs, score):
+    """Returns (box_html shown above the chart, track-record html shown below)."""
+    if score is None:
+        return "", ""
+    N, T, H = len(df), SENS[p["signals"]], p["horizon"]
+    cls = lambda v: "pos" if v >= 0 else "neg"
+    cur = float(score[-1])
+    last = sigs[-1] if sigs else None
+    fresh = last is not None and (N - 1 - last["i"]) <= 5
+    if fresh:
+        buy = last["side"] == "buy"
+        pl_ = trade_plan(df, sh, sl, liq_up, liq_dn, buy)
+        ago = N - 1 - last["i"]
+        box = (f"<div class='big'>Signal: <b class='{'pos' if buy else 'neg'}'>{'BUY' if buy else 'SELL'}</b> "
+               f"(score {last['score']:+.0f}, {'this bar' if ago == 0 else f'{ago} bars ago'})</div>"
+               f"<div>Why: {', '.join(last['why']) or '-'}</div>"
+               f"<div>Entry about {fmt(pl_['entry'])} | Stop {fmt(pl_['sl'])} | Target 1 {fmt(pl_['t1'])} | "
+               f"Target 2 {fmt(pl_['t2'])} <span style='color:#9ca3af'>(stop sits beyond the latest swing)</span></div>")
+    else:
+        extra = (f" Last signal: {last['side'].upper()} {N - 1 - last['i']} bars ago." if last else "")
+        box = (f"<div class='big'>Signal: <b>No fresh buy/sell</b> (score <span class='{cls(cur)}'>{cur:+.0f}</span>, "
+               f"needs {T:+d} or {-T:+d})</div><div style='color:#9ca3af'>{extra.strip()}</div>")
+    # ---- track record on this chart's own history
+    base_idx = list(range(60, N - H, max(1, (N - H) // 1500)))
+    rows, tot = [], []
+    for side, name in (("buy", "Buy"), ("sell", "Sell")):
+        mine = trade_outcomes(df, [(x["i"], side) for x in sigs if x["side"] == side], H)
+        rnd = trade_outcomes(df, [(i, side) for i in base_idx], H)
+        if not mine:
+            continue
+        tot += mine
+        w = sum(1 for r, _ in mine if r == "W") / len(mine)
+        l = sum(1 for r, _ in mine if r == "L") / len(mine)
+        rw = (sum(1 for r, _ in rnd if r == "W") / len(rnd)) if rnd else float("nan")
+        rows.append([name, len(mine), f"{w * 100:.0f}%", f"{l * 100:.0f}%", f"{max(0.0, 1 - w - l) * 100:.0f}%",
+                     f"{np.mean([x for _, x in mine]):+.2f}R", f"{rw * 100:.0f}%" if rw == rw else "-"])
+    if not tot:
+        return box, "<h2>Signal track record</h2><div>No completed signals yet on this data. Choose a longer period.</div>"
+    w = sum(1 for r, _ in tot if r == "W") / len(tot)
+    lo_ = sum(1 for r, _ in tot if r == "L") / len(tot)
+    avg = float(np.mean([x for _, x in tot]))
+    rows.append(["All signals", len(tot), f"{w * 100:.0f}%", f"{lo_ * 100:.0f}%",
+                 f"{max(0.0, 1 - w - lo_) * 100:.0f}%", f"{avg:+.2f}R", ""])
+    verdict = ("Too few signals to judge (under 20). Treat these markers as ideas only." if len(tot) < 20 else
+               "Results are above break-even on this chart's past data, but past results do not guarantee future ones." if avg > 0.05 else
+               "No clear edge on this chart's past data. Be careful acting on these signals alone.")
+    html = (f"<h2>Buy / sell signal track record</h2>"
+            f"<div>Each past signal is tested: enter at the signal candle's close, stop 1.5 x ATR away, target 1.5 x that risk, "
+            f"within the next {H} bars (if both are touched in one bar it counts as a stop). "
+            f"Costs, slippage and gaps are not included.</div>"
+            f"{table(rows, ['Side', 'Signals tested', 'Target first', 'Stop first', 'Neither', 'Average result', 'Random entries, target first'])}"
+            f"<div>Break-even for this set-up is about 40% target-first. <b>{verdict}</b></div>")
+    return box, html
+
+
 # ----------------------------------------------------------- page + controls
 SYMS = [("Nifty 50", "^NSEI"), ("Bank Nifty", "^NSEBANK"), ("Reliance", "RELIANCE.NS"),
         ("TCS", "TCS.NS"), ("HDFC Bank", "HDFCBANK.NS"), ("Infosys", "INFY.NS"), ("SBI", "SBIN.NS")]
@@ -903,6 +1058,7 @@ def parse_params(q):
                 bars=num("bars", 150, 20, 2000, int), detail=g("detail", "clean"),
                 view=g("view", "interactive"), refresh=num("refresh", 0, 0, 600, int),
                 horizon=num("horizon", 20, 5, 200, int),
+                signals=(g("signals", "normal") if g("signals", "normal") in ("off", "sensitive", "normal", "strict") else "normal"),
                 gift=num("gift", 0.0, 0.0, 10000000.0, float), gift_prev=num("gift_prev", 0.0, 0.0, 10000000.0, float),
                 capital=num("capital", 100000, 1000, 100000000, int),
                 risk=num("risk", 1.0, 0.1, 5.0, float))
@@ -1020,7 +1176,7 @@ def sel(name, choices, cur, auto=True):
 
 
 def controls(p):
-    base = {k: p[k] for k in ("symbol", "interval", "period", "bars", "detail", "view", "refresh", "horizon", "gift", "gift_prev", "capital", "risk")}
+    base = {k: p[k] for k in ("symbol", "interval", "period", "bars", "detail", "view", "refresh", "horizon", "signals", "gift", "gift_prev", "capital", "risk")}
 
     def link(**ch):
         d = dict(base); d.update(ch)
@@ -1048,6 +1204,7 @@ def controls(p):
 <label>Chart{sel('view', [('interactive', 'Interactive'), ('static', 'Static (easy scroll)')], p['view'])}</label>
 <label>Auto-refresh{sel('refresh', [(0, 'Off'), (30, '30 s'), (60, '1 min'), (120, '2 min')], p['refresh'])}</label>
 <label>Forecast bars{sel('horizon', [10, 20, 50, 100], p['horizon'])}</label>
+<label>Buy/Sell signals{sel('signals', [('normal', 'Normal'), ('strict', 'Strict'), ('sensitive', 'Sensitive'), ('off', 'Off')], p['signals'])}</label>
 <label>GIFT Nifty<input name="gift" value="{p['gift']:g}" size="8"></label>
 <label>GIFT prev close<input name="gift_prev" value="{p['gift_prev']:g}" size="8"></label>
 <label>Capital Rs<input name="capital" value="{p['capital']}" size="8"></label>
@@ -1083,6 +1240,9 @@ def build_parts(p, swing_n=5):
     sh, sl = swing_points(df, swing_n)
     struct = market_structure(df, sh, sl)
     events = structure_events(df, sh, sl, swing_n)
+    sigs, sig_score = [], None
+    if p["signals"] != "off":
+        sigs, sig_score, _ = signal_engine(df, sh, sl, events, swing_n, SENS[p["signals"]])
     obs, fvgs = order_blocks(df), fair_value_gaps(df)
     price = df.Close.iloc[-1]
     liq_up, liq_dn, eqh, eql = liquidity_levels(sh, sl, price)
@@ -1096,7 +1256,7 @@ def build_parts(p, swing_n=5):
     interactive = p["view"] != "static"
     fig, init, maxx = build_chart(df, sh, sl, obs, fvgs, events, liq_up, liq_dn, plan, p["interval"],
                             p["bars"], p["detail"] != "full", interactive, market_of(p["symbol"]),
-                            p["gift"] if p["symbol"] == "^NSEI" else 0.0)
+                            p["gift"] if p["symbol"] == "^NSEI" else 0.0, sigs)
     config = {"displaylogo": False, "doubleClick": False, "scrollZoom": interactive,
               "staticPlot": not interactive, "displayModeBar": False}
     chart = fig.to_html(full_html=False, include_plotlyjs="cdn", config=config, div_id="chart")
@@ -1129,16 +1289,21 @@ def build_parts(p, swing_n=5):
                 ["Relative volume", f"{r.RVOL:.2f}x" if has_vol else "n/a (index has no volume)"]]
     bias_txt = "Bullish" if bias > 1 else "Bearish" if bias < -1 else "Neutral"
     try:
+        signal_box, signal_stats_html = signal_sections(p, df, sh, sl, liq_up, liq_dn, sigs, sig_score)
+    except Exception as e:
+        signal_box, signal_stats_html = "", f"<div>Could not compute signals: {_html.escape(str(e))}</div>"
+    try:
         forecast_html = forecast_section(p, df, plan, liq_up, liq_dn)
     except Exception as e:
         forecast_html = f"<h2>Forecast</h2><div>Could not compute the forecast: {_html.escape(str(e))}</div>"
     top = f"""<div class="big"><b>{_html.escape(p['symbol'])}</b> {price:,.2f} ({chg:+.2f}%) | RSI {r.RSI:.0f} | Bias {bias:+d} ({bias_txt})</div>
-<div>Last bar: {df.index[-1]} | {p['interval']} candles, {p['period']} ({len(df)} bars loaded) | Yahoo data may be ~15 min delayed | Generated {time.strftime('%H:%M:%S')} | {VERSION}</div>"""
+<div>Last bar: {df.index[-1]} | {p['interval']} candles, {p['period']} ({len(df)} bars loaded) | Yahoo data may be ~15 min delayed | Generated {time.strftime('%H:%M:%S')} | {VERSION}</div>{signal_box}"""
     rest = f"""<h2>Swing plan: {plan['side']}</h2>{table(plan_rows, ['Level', 'Price'])}
 <div>Risk per share {fmt(plan['risk'])}. At {p['risk']}% risk on Rs {p['capital']:,}: <b>{qty} shares</b>.</div>
 <h2>Reversal scores (heuristic, not a calibrated probability)</h2>
 <div>Bullish: <b>{bull_p:.0f}/100</b> &nbsp; Bearish: <b>{bear_p:.0f}/100</b></div>
 <ul>{''.join('<li>🟢 ' + n + '</li>' for n in nb)}{''.join('<li>🔴 ' + n + '</li>' for n in nr)}</ul>
+{signal_stats_html}
 {forecast_html}
 <h2>Smart money</h2>
 <div>Structure: <b>{struct['trend']}</b> | Latest event: <b>{struct['event']}</b></div>
