@@ -39,7 +39,7 @@ def parse_chart(js) -> pd.DataFrame:
     return df[~df.index.duplicated(keep="last")]
 
 
-VERSION = "build 11"
+VERSION = "build 12"
 FALLBACK_RANGE = {"7d": "5d", "60d": "1mo"}
 LAST_ERR = ""
 
@@ -448,24 +448,54 @@ def build_chart(df, sh, sl, obs, fvgs, events, liq_up, liq_dn, plan, interval,
                            font=dict(size=11, color="#93c5fd"), bgcolor="rgba(0,0,0,0.5)", row=1, col=1)
 
     if sigs:
-        atr_v = df.ATR.values
-        for side, sym_, col, nm in (("buy", "triangle-up", "#22c55e", "Buy signal"), ("sell", "triangle-down", "#ef4444", "Sell signal")):
-            sel_ = [x for x in sigs if x["side"] == side]
+        atr_v, lowv, highv, closev = df.ATR.values, df.Low.values, df.High.values, df.Close.values
+        off = lambda i: 0.7 * atr_v[i] if np.isfinite(atr_v[i]) else 0.0
+        STY = {"Long entry": ("triangle-up", "#22c55e", -1, 15), "Long exit": ("x", "#86efac", 1, 12),
+               "Short entry": ("triangle-down", "#ef4444", 1, 15), "Short exit": ("x", "#fca5a5", -1, 12)}
+        evs_ = []
+        for t in sigs:
+            lg = t["side"] == "long"
+            evs_.append(dict(i=t["i0"], kind="Long entry" if lg else "Short entry", t=t))
+            if not t["open"]:
+                evs_.append(dict(i=t["i1"], kind="Long exit" if lg else "Short exit", t=t))
+        for kind, (sym_, col, direc, size) in STY.items():
+            sel_ = [e for e in evs_ if e["kind"] == kind]
             if not sel_:
                 continue
-            xs = [df.index[x["i"]] for x in sel_]
-            off = [0.7 * atr_v[x["i"]] if np.isfinite(atr_v[x["i"]]) else 0 for x in sel_]
-            ys = [(df.Low.values[x["i"]] - o) if side == "buy" else (df.High.values[x["i"]] + o) for x, o in zip(sel_, off)]
-            fig.add_trace(go.Scatter(x=xs, y=ys, mode="markers", name=nm,
-                                     marker=dict(symbol=sym_, size=15, color=col, line=dict(color="white", width=1)),
-                                     hovertext=[f"{nm.split()[0].upper()} (score {x['score']:+.0f}): " + ", ".join(x["why"]) for x in sel_],
-                                     hoverinfo="text"), row=1, col=1)
-        for x in [q for q in sigs if q["i"] >= wi][-(3 if clean else 10):]:
-            b_ = x["side"] == "buy"
-            o_ = 0.7 * atr_v[x["i"]] if np.isfinite(atr_v[x["i"]]) else 0
-            fig.add_annotation(x=df.index[x["i"]], y=(df.Low.values[x["i"]] - o_) if b_ else (df.High.values[x["i"]] + o_),
-                               text="<b>BUY</b>" if b_ else "<b>SELL</b>", showarrow=False, yshift=-20 if b_ else 20,
-                               font=dict(size=12, color="#4ade80" if b_ else "#f87171"), row=1, col=1)
+            ys = [(lowv[e["i"]] - off(e["i"])) if direc < 0 else (highv[e["i"]] + off(e["i"])) for e in sel_]
+            txt = []
+            for e in sel_:
+                t = e["t"]
+                if "entry" in kind:
+                    txt.append(f"{kind} (score {t['score']:+.0f}): " + ", ".join(t["why"]) +
+                               f" | stop {t['stop']:,.2f}, target {t['tgt']:,.2f}")
+                else:
+                    txt.append(f"{kind}: {EXIT_TEXT[t['reason']]} | result {t['R']:+.2f}R")
+            mk = dict(symbol=sym_, size=size, color=col, line=dict(color=col if sym_ == "x" else "white", width=3 if sym_ == "x" else 1))
+            fig.add_trace(go.Scatter(x=[df.index[e["i"]] for e in sel_], y=ys, mode="markers", name=kind, marker=mk,
+                                     hovertext=txt, hoverinfo="text"), row=1, col=1)
+        shown = [t for t in sigs if t["open"] or (t["i1"] is not None and t["i1"] >= wi)][-(6 if clean else 30):]
+        for good, col in ((True, "#22c55e"), (False, "#ef4444")):
+            xs_, ys_ = [], []
+            for t in shown:
+                if t["open"] or (t["R"] > 0) != good:
+                    continue
+                xs_ += [df.index[t["i0"]], df.index[t["i1"]], None]
+                ys_ += [t["p0"], t["p1"], None]
+            if xs_:
+                fig.add_trace(go.Scatter(x=xs_, y=ys_, mode="lines", showlegend=False, hoverinfo="skip",
+                                         line=dict(color=col, width=1.6, dash="dot")), row=1, col=1)
+        if sigs[-1]["open"]:
+            t = sigs[-1]
+            x0, x1_ = df.index[t["i0"]], df.index[-1]
+            for lvl, col in ((t["stop"], "#ef4444"), (t["tgt"], "#22c55e")):
+                fig.add_trace(go.Scatter(x=[x0, x1_], y=[lvl, lvl], mode="lines", showlegend=False, hoverinfo="skip",
+                                         line=dict(color=col, width=1.2, dash="dash")), row=1, col=1)
+        for e in [q for q in evs_ if q["i"] >= wi][-(4 if clean else 14):]:
+            sym_, col, direc, size = STY[e["kind"]]
+            yv = (lowv[e["i"]] - off(e["i"])) if direc < 0 else (highv[e["i"]] + off(e["i"]))
+            fig.add_annotation(x=df.index[e["i"]], y=yv, text="<b>" + e["kind"].upper() + "</b>", showarrow=False,
+                               yshift=-20 if direc < 0 else 20, font=dict(size=11, color=col), row=1, col=1)
 
     for key, color, dash, name in (("sl", "#ef4444", "solid", "SL"), ("t1", "#22c55e", "dash", "T1"),
                                    ("t2", "#16a34a", "dash", "T2")):
@@ -910,7 +940,7 @@ def global_html(df, gift=0.0, gift_prev=0.0):
 
 
 
-# ------------------------------------------------------------ buy / sell signals
+# ------------------------------------------------------- long / short entry-exit signals
 SENS = {"sensitive": 3, "normal": 4, "strict": 5}
 REASON_TEXT = {
     "trend": ("Price above SMA50", "Price below SMA50"),
@@ -921,10 +951,69 @@ REASON_TEXT = {
     "struct": ("Bullish BOS / CHoCH", "Bearish BOS / CHoCH"),
     "sweep": ("Sell-side liquidity sweep", "Buy-side liquidity sweep"),
 }
+EXIT_TEXT = {"stop": "Stop-loss hit", "target": "Target reached", "reversal": "Momentum faded (score back to zero)"}
+STOP_ATR, RR_TARGET = 1.5, 1.5
+
+
+def _first(mask):
+    return int(mask.argmax()) if mask.size and mask.any() else 10 ** 9
+
+
+def simulate_trade(arr, score, i, side, stop_atr=STOP_ATR, rr=RR_TARGET, exit_level=0.0):
+    """Enter at close of bar i. Exit on stop, target, or the score fading back to zero (stop wins ties)."""
+    close, hi, lo, atr = arr
+    e, a = close[i], atr[i]
+    if not np.isfinite(a) or a <= 0 or i + 1 >= len(close):
+        return None
+    d = 1 if side == "long" else -1
+    risk = stop_atr * a
+    stop, tgt = e - d * risk, e + d * rr * risk
+    h, l, sc = hi[i + 1:], lo[i + 1:], score[i + 1:]
+    js = _first(l <= stop) if d == 1 else _first(h >= stop)
+    jt = _first(h >= tgt) if d == 1 else _first(l <= tgt)
+    jr = _first(sc <= exit_level) if d == 1 else _first(sc >= -exit_level)
+    j = min(js, jt, jr)
+    t = dict(side=side, i0=i, p0=float(e), stop=float(stop), tgt=float(tgt), risk=float(risk))
+    if j == 10 ** 9:
+        t.update(i1=None, p1=float(close[-1]), reason=None, open=True, R=float(d * (close[-1] - e) / risk))
+        return t
+    k = i + 1 + j
+    if j == js:
+        reason, p1 = "stop", stop
+    elif j == jt:
+        reason, p1 = "target", tgt
+    else:
+        reason, p1 = "reversal", close[k]
+    t.update(i1=k, p1=float(p1), reason=reason, open=False, R=float(d * (p1 - e) / risk))
+    return t
+
+
+def run_signals(df, score, thresh):
+    """Walk through history: enter when the score crosses the threshold while flat, exit by the trade rules."""
+    arr = (df.Close.values, df.High.values, df.Low.values, df.ATR.values)
+    N, trades, i = len(df), [], 1
+    while i < N - 1:
+        side = None
+        if score[i] >= thresh and score[i - 1] < thresh:
+            side = "long"
+        elif score[i] <= -thresh and score[i - 1] > -thresh:
+            side = "short"
+        if side is None:
+            i += 1
+            continue
+        t = simulate_trade(arr, score, i, side)
+        if t is None:
+            i += 1
+            continue
+        trades.append(t)
+        if t["open"]:
+            break
+        i = t["i1"] + (0 if t["reason"] == "reversal" else 1)
+    return trades
 
 
 def signal_engine(df, sh, sl, events, n, thresh):
-    """Score every bar from past data only. Returns (signals, score, components)."""
+    """Score every bar from past data only, then turn the score into trades. Returns (trades, score, components)."""
     N = len(df)
     close, hi, lo = df.Close.values, df.High.values, df.Low.values
     idx = df.index
@@ -955,93 +1044,177 @@ def signal_engine(df, sh, sl, events, n, thresh):
         if last_l is not None and lo[i] < last_l and close[i] > last_l: sweep[i] += 2
     comps = dict(trend=trend, ema=ema, macd=macd, mcross=mcross, rsi=rs, struct=struct, sweep=sweep)
     score = sum(comps.values())
-    sigs, last_b, last_s, cd = [], -10 ** 9, -10 ** 9, 6
-
-    def why(i, side):
-        sgn = 1 if side == "buy" else -1
-        return [REASON_TEXT[k][0 if sgn > 0 else 1] for k, a in comps.items() if a[i] * sgn > 0]
-    for i in range(1, N):
-        if score[i] >= thresh and score[i - 1] < thresh and i - last_b >= cd:
-            sigs.append(dict(i=i, side="buy", score=float(score[i]), why=why(i, "buy"))); last_b = i
-        if score[i] <= -thresh and score[i - 1] > -thresh and i - last_s >= cd:
-            sigs.append(dict(i=i, side="sell", score=float(score[i]), why=why(i, "sell"))); last_s = i
-    sigs.sort(key=lambda x: x["i"])
-    return sigs, score, comps
+    trades = run_signals(df, score, thresh)
+    for t in trades:
+        sgn = 1 if t["side"] == "long" else -1
+        t["score"] = float(score[t["i0"]])
+        t["why"] = [REASON_TEXT[k][0 if sgn > 0 else 1] for k, a_ in comps.items() if a_[t["i0"]] * sgn > 0]
+    return trades, score, comps
 
 
-def trade_outcomes(df, items, horizon, stop_atr=1.5, rr=1.5):
-    """items = [(bar, 'buy'|'sell')]. Entry at close, stop = stop_atr*ATR, target = rr*risk; tie counts as stop."""
-    n = len(df)
-    close, hi, lo, atr = df.Close.values, df.High.values, df.Low.values, df.ATR.values
-    res = []
-    for i, side in items:
-        if i + horizon >= n or not np.isfinite(atr[i]) or atr[i] <= 0:
-            continue
-        R, e, d = stop_atr * atr[i], close[i], (1 if side == "buy" else -1)
-        hw, lw = hi[i + 1:i + 1 + horizon], lo[i + 1:i + 1 + horizon]
-        th = (hw >= e + d * rr * R) if d == 1 else (lw <= e - rr * R)
-        sh_ = (lw <= e - R) if d == 1 else (hw >= e + R)
-        ti = th.argmax() if th.any() else 10 ** 9
-        si = sh_.argmax() if sh_.any() else 10 ** 9
-        if ti < si: res.append(("W", rr))
-        elif si < 10 ** 9: res.append(("L", -1.0))
-        else: res.append(("N", float(np.clip(d * (close[i + horizon] - e) / R, -1, rr))))
-    return res
-
-
-def signal_sections(p, df, sh, sl, liq_up, liq_dn, sigs, score):
-    """Returns (box_html shown above the chart, track-record html shown below)."""
+def signal_sections(p, df, sh, sl, liq_up, liq_dn, trades, score):
+    """Returns (box shown above the chart, track-record section shown below it)."""
     if score is None:
         return "", ""
-    N, T, H = len(df), SENS[p["signals"]], p["horizon"]
+    N, T = len(df), SENS[p["signals"]]
     cls = lambda v: "pos" if v >= 0 else "neg"
     cur = float(score[-1])
-    last = sigs[-1] if sigs else None
-    fresh = last is not None and (N - 1 - last["i"]) <= 5
-    if fresh:
-        buy = last["side"] == "buy"
-        pl_ = trade_plan(df, sh, sl, liq_up, liq_dn, buy)
-        ago = N - 1 - last["i"]
-        box = (f"<div class='big'>Signal: <b class='{'pos' if buy else 'neg'}'>{'BUY' if buy else 'SELL'}</b> "
-               f"(score {last['score']:+.0f}, {'this bar' if ago == 0 else f'{ago} bars ago'})</div>"
+    last = trades[-1] if trades else None
+    if last is not None and last["open"]:
+        lg, ago = last["side"] == "long", N - 1 - last["i0"]
+        head = ("LONG ENTRY" if lg else "SHORT ENTRY") if ago <= 5 else ("In a LONG trade" if lg else "In a SHORT trade")
+        when = "this bar" if ago == 0 else f"{ago} bars ago"
+        box = (f"<div class='big'>Signal: <b class='{'pos' if lg else 'neg'}'>{head}</b> "
+               f"<span style='font-size:16px'>(entered {when} at {fmt(last['p0'])}, score {last['score']:+.0f})</span></div>"
                f"<div>Why: {', '.join(last['why']) or '-'}</div>"
-               f"<div>Entry about {fmt(pl_['entry'])} | Stop {fmt(pl_['sl'])} | Target 1 {fmt(pl_['t1'])} | "
-               f"Target 2 {fmt(pl_['t2'])} <span style='color:#9ca3af'>(stop sits beyond the latest swing)</span></div>")
+               f"<div>Stop-loss {fmt(last['stop'])} | Target {fmt(last['tgt'])} | Exit early if the score falls back to zero | "
+               f"Open result <span class='{cls(last['R'])}'>{last['R']:+.2f}R</span></div>")
+    elif last is not None and (N - 1 - last["i1"]) <= 5:
+        lg, ago = last["side"] == "long", N - 1 - last["i1"]
+        box = (f"<div class='big'>Signal: <b class='{'pos' if lg else 'neg'}'>{'LONG EXIT' if lg else 'SHORT EXIT'}</b> "
+               f"<span style='font-size:16px'>({'this bar' if ago == 0 else f'{ago} bars ago'}: {EXIT_TEXT[last['reason']]})</span></div>"
+               f"<div>That trade closed at <span class='{cls(last['R'])}'>{last['R']:+.2f}R</span>. No open position now "
+               f"(score {cur:+.0f}; a new entry needs {T:+d} or {-T:+d}).</div>")
     else:
-        extra = (f" Last signal: {last['side'].upper()} {N - 1 - last['i']} bars ago." if last else "")
-        box = (f"<div class='big'>Signal: <b>No fresh buy/sell</b> (score <span class='{cls(cur)}'>{cur:+.0f}</span>, "
-               f"needs {T:+d} or {-T:+d})</div><div style='color:#9ca3af'>{extra.strip()}</div>")
-    # ---- track record on this chart's own history
-    base_idx = list(range(60, N - H, max(1, (N - H) // 1500)))
-    rows, tot = [], []
-    for side, name in (("buy", "Buy"), ("sell", "Sell")):
-        mine = trade_outcomes(df, [(x["i"], side) for x in sigs if x["side"] == side], H)
-        rnd = trade_outcomes(df, [(i, side) for i in base_idx], H)
+        box = (f"<div class='big'>Signal: <b>Flat, no position</b> (score <span class='{cls(cur)}'>{cur:+.0f}</span>, "
+               f"long entry needs {T:+d}, short entry needs {-T:+d})</div>")
+    closed = [t for t in trades if not t["open"]]
+    if not closed:
+        return box, "<h2>Entry / exit signal track record</h2><div>No completed trades yet on this data. Choose a longer period.</div>"
+    arr = (df.Close.values, df.High.values, df.Low.values, df.ATR.values)
+    sc = np.asarray(score)
+    step = max(1, (N - 2) // 400)
+    rows, allR = [], []
+    for side, name in (("long", "Long"), ("short", "Short")):
+        mine = [t for t in closed if t["side"] == side]
         if not mine:
             continue
-        tot += mine
-        w = sum(1 for r, _ in mine if r == "W") / len(mine)
-        l = sum(1 for r, _ in mine if r == "L") / len(mine)
-        rw = (sum(1 for r, _ in rnd if r == "W") / len(rnd)) if rnd else float("nan")
-        rows.append([name, len(mine), f"{w * 100:.0f}%", f"{l * 100:.0f}%", f"{max(0.0, 1 - w - l) * 100:.0f}%",
-                     f"{np.mean([x for _, x in mine]):+.2f}R", f"{rw * 100:.0f}%" if rw == rw else "-"])
-    if not tot:
-        return box, "<h2>Signal track record</h2><div>No completed signals yet on this data. Choose a longer period.</div>"
-    w = sum(1 for r, _ in tot if r == "W") / len(tot)
-    lo_ = sum(1 for r, _ in tot if r == "L") / len(tot)
-    avg = float(np.mean([x for _, x in tot]))
-    rows.append(["All signals", len(tot), f"{w * 100:.0f}%", f"{lo_ * 100:.0f}%",
-                 f"{max(0.0, 1 - w - lo_) * 100:.0f}%", f"{avg:+.2f}R", ""])
-    verdict = ("Too few signals to judge (under 20). Treat these markers as ideas only." if len(tot) < 20 else
-               "Results are above break-even on this chart's past data, but past results do not guarantee future ones." if avg > 0.05 else
+        rnd = [simulate_trade(arr, sc, i, side) for i in range(60, N - 1, step)]
+        rnd = [t["R"] for t in rnd if t is not None and not t["open"]]
+        R = [t["R"] for t in mine]
+        allR += R
+        cnt = lambda r: sum(1 for t in mine if t["reason"] == r)
+        rows.append([name, len(mine), f"{sum(1 for x in R if x > 0) / len(R) * 100:.0f}%", f"{np.mean(R):+.2f}R",
+                     f"{sum(R):+.1f}R", cnt("target"), cnt("stop"), cnt("reversal"),
+                     f"{np.mean(rnd):+.2f}R" if rnd else "-"])
+    rows.append(["All trades", len(allR), f"{sum(1 for x in allR if x > 0) / len(allR) * 100:.0f}%", f"{np.mean(allR):+.2f}R",
+                 f"{sum(allR):+.1f}R", sum(1 for t in closed if t["reason"] == "target"),
+                 sum(1 for t in closed if t["reason"] == "stop"), sum(1 for t in closed if t["reason"] == "reversal"), ""])
+    avg = float(np.mean(allR))
+    verdict = ("Too few trades to judge (under 20). Treat the markers as ideas only." if len(allR) < 20 else
+               "Positive on this chart's past data, but past results do not guarantee future ones." if avg > 0.05 else
                "No clear edge on this chart's past data. Be careful acting on these signals alone.")
-    html = (f"<h2>Buy / sell signal track record</h2>"
-            f"<div>Each past signal is tested: enter at the signal candle's close, stop 1.5 x ATR away, target 1.5 x that risk, "
-            f"within the next {H} bars (if both are touched in one bar it counts as a stop). "
-            f"Costs, slippage and gaps are not included.</div>"
-            f"{table(rows, ['Side', 'Signals tested', 'Target first', 'Stop first', 'Neither', 'Average result', 'Random entries, target first'])}"
-            f"<div>Break-even for this set-up is about 40% target-first. <b>{verdict}</b></div>")
+    html = (f"<h2>Entry / exit signal track record</h2>"
+            f"<div>Each past signal is replayed as a trade: enter at the signal candle's close; stop {STOP_ATR} x ATR away; "
+            f"target {RR_TARGET} x that risk; or exit early when the score fades back to zero. A stop and target in the same "
+            f"candle counts as a stop. R = one unit of risk. Costs, slippage and gaps are not included.</div>"
+            f"{table(rows, ['Side', 'Trades', 'Win rate', 'Average', 'Total', 'Target exits', 'Stop exits', 'Fade exits', 'Random entries, average'])}"
+            f"<div><b>{verdict}</b> The open trade, if any, is not counted.</div>")
     return box, html
+
+
+
+# ---------------------------------------------------------- commodities (India)
+# Yahoo Finance has no MCX feed, so global benchmark futures are converted to Indian units using USD/INR.
+COMMODITIES = [
+    ("Gold", "GC=F", "per 10 g", lambda c, fx: c * fx / 31.1035 * 10),
+    ("Silver", "SI=F", "per kg", lambda c, fx: c * fx / 31.1035 * 1000),
+    ("Crude oil (WTI)", "CL=F", "per barrel", lambda c, fx: c * fx),
+    ("Brent crude", "BZ=F", "per barrel", lambda c, fx: c * fx),
+    ("Natural gas", "NG=F", "per mmBtu", lambda c, fx: c * fx),
+    ("Copper", "HG=F", "per kg", lambda c, fx: c * fx / 0.45359237),
+    ("Aluminium", "ALI=F", "per kg", lambda c, fx: c * fx / 1000),
+]
+INDIAN_COMMODITY_ETFS = [("Gold ETF (GOLDBEES)", "GOLDBEES.NS"), ("Silver ETF (SILVERBEES)", "SILVERBEES.NS")]
+COMMODITY_PICKS = {"Gold ETF (GOLDBEES)": "GOLDBEES.NS", "Silver ETF (SILVERBEES)": "SILVERBEES.NS",
+                   "Gold futures (USD)": "GC=F", "Silver futures (USD)": "SI=F", "Crude oil WTI (USD)": "CL=F",
+                   "Brent crude (USD)": "BZ=F", "Natural gas (USD)": "NG=F", "Copper (USD)": "HG=F"}
+_comm_cache = {}
+
+
+def commodity_data():
+    import concurrent.futures as cf
+    items = [("fx", "USD/INR", "INR=X")] + [("com", n, sy) for n, sy, _, _ in COMMODITIES] + \
+            [("etf", n, sy) for n, sy in INDIAN_COMMODITY_ETFS]
+
+    def one(it):
+        try:
+            return it, load(it[2], "1d", "3mo")
+        except Exception:
+            return it, pd.DataFrame()
+    with cf.ThreadPoolExecutor(max_workers=5) as ex:
+        res = {it[2]: d for it, d in ex.map(one, items)}
+    fx = res.get("INR=X", pd.DataFrame())
+    rows = []
+    if len(fx) > 3:
+        ch = _changes(fx.Close.values)
+        rows.append(dict(kind="fx", name="USD/INR", unit="rupees per US$", last=float(fx.Close.iloc[-1]),
+                         asof=str(fx.index[-1])[:10], usd=None, **ch))
+    for name, sym, unit, f in COMMODITIES:
+        d = res.get(sym, pd.DataFrame())
+        if len(d) < 3:
+            continue
+        if len(fx) > 3:
+            m = pd.merge_asof(d[["Close"]].sort_index(), fx[["Close"]].rename(columns={"Close": "fx"}).sort_index(),
+                              left_index=True, right_index=True, direction="backward")
+            m["fx"] = m["fx"].bfill()
+            inr = np.asarray(f(m["Close"].values, m["fx"].values), float)
+            rows.append(dict(kind="com", name=name, unit=unit, last=float(inr[-1]), asof=str(d.index[-1])[:10],
+                             usd=float(d.Close.iloc[-1]), symbol=sym, **_changes(inr)))
+        else:
+            rows.append(dict(kind="com", name=name, unit="USD (USD/INR unavailable)", last=float(d.Close.iloc[-1]),
+                             asof=str(d.index[-1])[:10], usd=float(d.Close.iloc[-1]), symbol=sym, **_changes(d.Close.values)))
+    for name, sym in INDIAN_COMMODITY_ETFS:
+        d = res.get(sym, pd.DataFrame())
+        if len(d) >= 3:
+            rows.append(dict(kind="etf", name=name, unit="per unit, NSE", last=float(d.Close.iloc[-1]),
+                             asof=str(d.index[-1])[:10], usd=None, symbol=sym, **_changes(d.Close.values)))
+    return pd.DataFrame(rows) if rows else None
+
+
+def commodity_data_cached(ttl=300):
+    now = time.time()
+    if "v" in _comm_cache and now - _comm_cache["t"] < ttl:
+        return _comm_cache["v"]
+    v = commodity_data()
+    if v is not None:
+        _comm_cache.update(t=now, v=v)
+    return v
+
+
+def commodity_html(df):
+    cls = lambda v: "pos" if v >= 0 else "neg"
+    fp = lambda v: "-" if v != v else f"<span class='{cls(v)}'>{v:+.2f}%</span>"
+    parts = []
+    fx = df[df.kind == "fx"]
+    if len(fx):
+        r = fx.iloc[0]
+        parts.append(f"<div class='big'>USD/INR {r['last']:.2f} {fp(r['d1'])}</div>"
+                     f"<div style='color:#9ca3af'>A rising dollar-rupee lifts rupee prices of gold, silver and crude "
+                     f"even when global prices are flat.</div>")
+    com = df[df.kind == "com"]
+    if len(com):
+        best, worst = com.sort_values("d1").iloc[-1], com.sort_values("d1").iloc[0]
+        parts.append(f"<div>Today: strongest <b>{best['name']}</b> {fp(best['d1'])} | weakest <b>{worst['name']}</b> {fp(worst['d1'])}</div>")
+        rows = "".join(f"<tr><td>{r['name']}</td><td>{r['last']:,.2f}</td><td>{r['unit']}</td><td>{fp(r['d1'])}</td>"
+                       f"<td>{fp(r['w1'])}</td><td>{fp(r['m1'])}</td><td>{r['asof']}</td></tr>" for _, r in com.iterrows())
+        parts.append("<h3>Commodities in Indian units (indicative)</h3><table><tr><th>Commodity</th><th>Price in rupees</th>"
+                     f"<th>Unit</th><th>1 Day</th><th>1 Week</th><th>1 Month</th><th>Session</th></tr>{rows}</table>")
+    etf = df[df.kind == "etf"]
+    if len(etf):
+        rows = "".join(f"<tr><td>{r['name']}</td><td>{r['last']:,.2f}</td><td>{fp(r['d1'])}</td><td>{fp(r['w1'])}</td>"
+                       f"<td>{fp(r['m1'])}</td><td>{r['asof']}</td></tr>" for _, r in etf.iterrows())
+        parts.append("<h3>Indian-listed gold and silver (NSE)</h3><table><tr><th>ETF</th><th>Price</th><th>1 Day</th>"
+                     f"<th>1 Week</th><th>1 Month</th><th>Session</th></tr>{rows}</table>")
+    if not parts:
+        return "<p>No commodity data could be loaded.</p>"
+    note = ("<p style='color:#9ca3af'>MCX prices are not available on the free data source used here. Rupee prices above are "
+            "global futures converted with USD/INR, before import duty, taxes and local premiums, so real MCX prices differ "
+            "(for gold and silver they are usually several percent higher). Use them to judge direction and strength, not exact "
+            "levels. The NSE gold and silver ETFs track domestic prices. To chart any of these with signals, type its symbol in "
+            "the stock box (for example GOLDBEES, SILVERBEES, GC=F, SI=F, CL=F).</p>")
+    return "<style>.pos{color:#4ade80}.neg{color:#f87171}</style>" + "".join(parts) + note + \
+        "<p><i>Data from Yahoo Finance, may be delayed. Educational use only.</i></p>"
 
 
 # ----------------------------------------------------------- page + controls
@@ -1277,7 +1450,8 @@ def controls(p):
     cp = chips(PERIODS[p["interval"]], p["period"], "period")
     cs = chips([(sy, nm) for nm, sy in SYMS], p["symbol"], "symbol")
     return f"""<div class="chips"><a href="/sectors" onclick="return nav(this)">Sector analysis</a>
-<a href="/global" onclick="return nav(this)">Global markets</a></div>
+<a href="/global" onclick="return nav(this)">Global markets</a>
+<a href="/commodities" onclick="return nav(this)">Commodities (India)</a></div>
 <div class="chips"><b>Candle</b>{ci}</div>
 <div class="chips"><b>Period</b>{cp}</div>
 <div class="chips"><b>Stock</b>{cs}</div>
@@ -1291,7 +1465,7 @@ def controls(p):
 <label>Auto-refresh{sel('refresh', [(0, 'Off'), (30, '30 s'), (60, '1 min'), (120, '2 min')], p['refresh'])}</label>
 <label>Forecast bars{sel('horizon', [10, 20, 50, 100], p['horizon'])}</label>
 <label>Forecast candles{sel('fcast', [('on', 'On'), ('off', 'Off')], p['fcast'])}</label>
-<label>Buy/Sell signals{sel('signals', [('normal', 'Normal'), ('strict', 'Strict'), ('sensitive', 'Sensitive'), ('off', 'Off')], p['signals'])}</label>
+<label>Entry/Exit signals{sel('signals', [('normal', 'Normal'), ('strict', 'Strict'), ('sensitive', 'Sensitive'), ('off', 'Off')], p['signals'])}</label>
 <label>GIFT Nifty<input name="gift" value="{p['gift']:g}" size="8"></label>
 <label>GIFT prev close<input name="gift_prev" value="{p['gift_prev']:g}" size="8"></label>
 <label>Capital Rs<input name="capital" value="{p['capital']}" size="8"></label>
@@ -1451,6 +1625,12 @@ def make_handler():
             u = urlparse(self.path)
             if u.path == "/ping":
                 return self._send(200, b"ok", "text/plain")
+            if u.path == "/commodities":
+                p = parse_params(parse_qs(u.query))
+                data = commodity_data_cached()
+                inner = commodity_html(data) if data is not None else "<p>Could not load commodity data. Try again in a minute.</p>"
+                body = '<div class="chips"><a href="/" onclick="return nav(this)">Back to stock analysis</a></div>' + inner
+                return self._send(200, page(body, p).encode("utf-8"))
             if u.path == "/global":
                 p = parse_params(parse_qs(u.query))
                 data = global_data_cached()

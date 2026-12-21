@@ -13,7 +13,7 @@ st.set_page_config(page_title="Indian Stock Analyzer", layout="wide",
 st.markdown("<style>.block-container{padding-top:1.2rem}</style>", unsafe_allow_html=True)
 st.title("Indian Stock Analyzer")
 
-section = st.radio("Section", ["Stock analysis", "Sector analysis", "Global markets"], horizontal=True,
+section = st.radio("Section", ["Stock analysis", "Sector analysis", "Global markets", "Commodities (India)"], horizontal=True,
                    label_visibility="collapsed")
 
 with st.expander("GIFT Nifty level (optional, type it from your broker app)"):
@@ -21,6 +21,17 @@ with st.expander("GIFT Nifty level (optional, type it from your broker app)"):
     gift = g1.number_input("GIFT Nifty now", min_value=0.0, value=0.0, step=1.0, format="%.2f")
     gift_prev = g2.number_input("GIFT Nifty previous close", min_value=0.0, value=0.0, step=1.0, format="%.2f")
     st.caption("Shown as a key level on the Nifty 50 chart and used for the expected opening gap in Global markets.")
+
+if section == "Commodities (India)":
+    if st.button("Refresh data"):
+        A._comm_cache.clear()
+    with st.spinner("Loading commodity prices (10-20 seconds the first time)..."):
+        cdata = A.commodity_data_cached()
+    if cdata is None:
+        st.error("Could not load commodity data right now. Wait a minute and press Refresh data.")
+    else:
+        components.html(A.embed_page(A.commodity_html(cdata)), height=1100, scrolling=True)
+    st.stop()
 
 if section == "Global markets":
     if st.button("Refresh data"):
@@ -50,9 +61,11 @@ if section == "Sector analysis":
 # ---------------------------------------------------------------- controls
 names = [n for n, _ in A.SYMS]
 pick = st.radio("Stock", names, horizontal=True)
+commodity = st.selectbox("Or pick a commodity / gold-silver ETF", ["-"] + list(A.COMMODITY_PICKS))
 custom = st.text_input("Or type any symbol here (e.g. TATAMOTORS, ZOMATO.NS, ^GSPC, GC=F) and press Enter",
                        value="", placeholder="Leave empty to use the buttons above")
-symbol = custom.strip() if custom.strip() else dict(A.SYMS)[pick]
+symbol = (custom.strip() if custom.strip() else
+          A.COMMODITY_PICKS[commodity] if commodity != "-" else dict(A.SYMS)[pick])
 
 interval = st.radio("Candle interval", A.INTERVALS, index=2, horizontal=True)
 periods = A.PERIODS[interval]
@@ -68,7 +81,7 @@ with st.expander("More settings"):
                           format_func=lambda v: "Clean" if v == "clean" else "Full")
     view = m3.selectbox("Chart", ["interactive", "static"],
                         format_func=lambda v: "Interactive" if v == "interactive" else "Static")
-    signals = m4.selectbox("Buy/Sell signals", ["normal", "strict", "sensitive", "off"],
+    signals = m4.selectbox("Entry/Exit signals", ["normal", "strict", "sensitive", "off"],
                            format_func=lambda v: v.capitalize())
     fcast = m5.selectbox("Forecast candles", ["on", "off"], format_func=lambda v: v.capitalize())
     n1, n2, n3, n4 = st.columns(4)
