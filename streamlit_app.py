@@ -13,6 +13,23 @@ st.set_page_config(page_title="Indian Stock Analyzer", layout="wide",
 st.markdown("<style>.block-container{padding-top:1.2rem}</style>", unsafe_allow_html=True)
 st.title("Indian Stock Analyzer")
 
+section = st.radio("Section", ["Stock analysis", "Sector analysis"], horizontal=True,
+                   label_visibility="collapsed")
+if section == "Sector analysis":
+    c1, c2 = st.columns([4, 1])
+    with c1:
+        per = st.radio("Period", list(A.PERIOD_LABEL), format_func=A.PERIOD_LABEL.get, horizontal=True)
+    with c2:
+        if st.button("Refresh data"):
+            A._sector_cache.clear()
+    with st.spinner("Loading sector data (about 10-20 seconds the first time)..."):
+        data = A.sector_data_cached()
+    if data is None:
+        st.error("Could not load sector data right now. Wait a minute and press Refresh data.")
+    else:
+        components.html(A.embed_page(A.sector_html(*data, per)), height=1700, scrolling=True)
+    st.stop()
+
 # ---------------------------------------------------------------- controls
 names = [n for n, _ in A.SYMS] + ["Other"]
 c1, c2 = st.columns([3, 2])

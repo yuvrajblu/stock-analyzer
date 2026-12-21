@@ -39,6 +39,7 @@ def parse_chart(js) -> pd.DataFrame:
     return df[~df.index.duplicated(keep="last")]
 
 
+VERSION = "build 8"
 FALLBACK_RANGE = {"7d": "5d", "60d": "1mo"}
 LAST_ERR = ""
 
@@ -453,10 +454,6 @@ def build_chart(df, sh, sl, obs, fvgs, events, liq_up, liq_dn, plan, interval,
     fig.update_yaxes(gridcolor="rgba(255,255,255,0.06)", fixedrange=True)  # y is auto-fitted by the page script
     span_w = max(win.High.max() - win.Low.min(), price * 0.001)
     fig.update_yaxes(range=[win.Low.min() - 0.08 * span_w, win.High.max() + 0.08 * span_w], row=1, col=1)
-    try:  # limit panning to the data plus the blank area (needs a recent plotly; ignored otherwise)
-        fig.update_xaxes(minallowed=str(df.index[0])[:19], maxallowed=maxx)
-    except Exception:
-        pass
     fig.update_layout(height=900 if has_vol else 820, margin=dict(l=8, r=8, t=40, b=8),
                       template="plotly_dark", dragmode=("pan" if interactive else False),
                       hovermode="x", xaxis_rangeslider_visible=False,
@@ -637,6 +634,115 @@ A {side} plan with a 1.5 to 1 reward-to-risk ratio needs to reach Target 1 befor
 These are estimates from past behaviour, not predictions or advice. News and gaps can break any pattern.</i></div>"""
 
 
+
+# --------------------------------------------------------------- sectors
+SECTORS = {
+    "IT": ["TCS", "INFY", "HCLTECH", "WIPRO", "TECHM", "LTIM"],
+    "Private Banks": ["HDFCBANK", "ICICIBANK", "AXISBANK", "KOTAKBANK", "INDUSINDBK"],
+    "PSU Banks": ["SBIN", "BANKBARODA", "PNB", "CANBK", "UNIONBANK"],
+    "Financial Services": ["BAJFINANCE", "BAJAJFINSV", "HDFCLIFE", "SBILIFE", "SHRIRAMFIN"],
+    "Auto": ["MARUTI", "M&M", "BAJAJ-AUTO", "EICHERMOT", "HEROMOTOCO", "TVSMOTOR"],
+    "Pharma & Healthcare": ["SUNPHARMA", "CIPLA", "DRREDDY", "DIVISLAB", "APOLLOHOSP", "LUPIN"],
+    "FMCG": ["HINDUNILVR", "ITC", "NESTLEIND", "BRITANNIA", "TATACONSUM", "DABUR"],
+    "Metals & Mining": ["TATASTEEL", "JSWSTEEL", "HINDALCO", "VEDL", "JINDALSTEL", "NMDC"],
+    "Oil, Gas & Energy": ["RELIANCE", "ONGC", "BPCL", "IOC", "COALINDIA", "GAIL"],
+    "Power": ["NTPC", "POWERGRID", "TATAPOWER", "ADANIGREEN", "ADANIPOWER"],
+    "Capital Goods & Infra": ["LT", "ADANIPORTS", "SIEMENS", "ABB", "BHEL", "HAL"],
+    "Cement": ["ULTRACEMCO", "GRASIM", "AMBUJACEM", "SHREECEM", "DALBHARAT"],
+    "Telecom": ["BHARTIARTL", "IDEA", "INDUSTOWER"],
+    "Realty": ["DLF", "GODREJPROP", "LODHA", "OBEROIRLTY", "PRESTIGE"],
+    "Consumer & Retail": ["TITAN", "TRENT", "ASIANPAINT", "DMART", "JUBLFOOD"],
+}
+PERIOD_LABEL = {"d1": "1 Day", "w1": "1 Week", "m1": "1 Month", "m3": "3 Months"}
+_sector_cache = {}
+
+
+def _changes(c):
+    def ch(k):
+        k = min(k, len(c) - 1)
+        return (c[-1] / c[-1 - k] - 1) * 100 if k >= 1 else float("nan")
+    return {"d1": ch(1), "w1": ch(5), "m1": ch(21), "m3": ch(63)}
+
+
+def sector_data():
+    """Daily % change of the main stocks in each sector. Returns (DataFrame, nifty_changes, as_of) or None."""
+    import concurrent.futures as cf
+    syms = sorted({s for v in SECTORS.values() for s in v})
+
+    def one(s):
+        try:
+            return s, load(s + ".NS", "1d", "6mo")
+        except Exception:
+            return s, None
+    with cf.ThreadPoolExecutor(max_workers=6) as ex:
+        res = dict(ex.map(one, syms))
+    rows = []
+    for sec, lst in SECTORS.items():
+        for s in lst:
+            d = res.get(s)
+            if d is None or len(d) < 3:
+                continue
+            c = d.Close.values
+            rows.append(dict(sector=sec, symbol=s, price=float(c[-1]), asof=str(d.index[-1])[:10], **_changes(c)))
+    if not rows:
+        return None
+    nd = load("^NSEI", "1d", "6mo")
+    nifty = _changes(nd.Close.values) if len(nd) > 3 else {k: float("nan") for k in PERIOD_LABEL}
+    df = pd.DataFrame(rows)
+    return df, nifty, f"{len(df)} of {len(syms)} stocks loaded, latest session {df['asof'].max()}"
+
+
+def sector_data_cached(ttl=600):
+    now = time.time()
+    if "v" in _sector_cache and now - _sector_cache["t"] < ttl:
+        return _sector_cache["v"]
+    v = sector_data()
+    if v is not None:
+        _sector_cache.update(t=now, v=v)
+    return v
+
+
+def sector_html(df, nifty, note, key="d1"):
+    lab = PERIOD_LABEL[key]
+    g = df.groupby("sector")[key]
+    summ = pd.DataFrame({"avg": g.mean(), "up": g.apply(lambda x: int((x > 0).sum())), "n": g.count()})
+    summ = summ.sort_values("avg", ascending=False)
+    nf = nifty.get(key, float("nan"))
+    cls = lambda v: "pos" if v >= 0 else "neg"
+    best, worst = summ.index[0], summ.index[-1]
+    head = (f"<div class='big'>Sector performance: {lab}</div>"
+            f"<div>Leading: <b>{best}</b> <span class='{cls(summ.avg.iloc[0])}'>{summ.avg.iloc[0]:+.2f}%</span> &nbsp;|&nbsp; "
+            f"Lagging: <b>{worst}</b> <span class='{cls(summ.avg.iloc[-1])}'>{summ.avg.iloc[-1]:+.2f}%</span> &nbsp;|&nbsp; "
+            f"Nifty 50: <span class='{cls(nf)}'>{nf:+.2f}%</span></div>"
+            f"<div style='color:#9ca3af'>{note}. Sector % = average of its listed stocks (equal weight).</div>")
+    fig = go.Figure(go.Bar(x=summ.avg.values, y=list(summ.index), orientation="h",
+                           marker_color=["#22c55e" if v >= 0 else "#ef4444" for v in summ.avg.values],
+                           text=[f"{v:+.2f}%" for v in summ.avg.values], textposition="auto"))
+    fig.update_layout(template="plotly_dark", height=60 + 34 * len(summ), margin=dict(l=8, r=8, t=10, b=24),
+                      yaxis=dict(autorange="reversed"), xaxis_title=f"% change ({lab})")
+    chart = fig.to_html(full_html=False, include_plotlyjs="cdn", div_id="secbar",
+                        config={"displayModeBar": False, "staticPlot": True})
+    blocks = ""
+    for i, (sec, r) in enumerate(summ.iterrows()):
+        sub = df[df.sector == sec].sort_values(key, ascending=False)
+        rows = "".join(f"<tr><td>{x.symbol}</td><td>{x.price:,.2f}</td>"
+                       f"<td class='{cls(x[key])}'>{x[key]:+.2f}%</td></tr>" for _, x in sub.iterrows())
+        rel = r.avg - nf
+        blocks += (f"<details{' open' if i < 2 else ''}><summary><b>{sec}</b> "
+                   f"<span class='{cls(r.avg)}'>{r.avg:+.2f}%</span> &nbsp; {int(r.up)}/{int(r.n)} stocks up "
+                   f"&nbsp; <span class='{cls(rel)}'>{rel:+.2f}% vs Nifty</span></summary>"
+                   f"<table><tr><th>Stock</th><th>Price</th><th>{lab}</th></tr>{rows}</table></details>")
+    top = df.sort_values(key, ascending=False)
+    mk = lambda d: "".join(f"<tr><td>{x.symbol}</td><td>{x.sector}</td><td class='{cls(x[key])}'>{x[key]:+.2f}%</td></tr>"
+                           for _, x in d.iterrows())
+    movers = (f"<h3>Top 5 gainers</h3><table><tr><th>Stock</th><th>Sector</th><th>{lab}</th></tr>{mk(top.head(5))}</table>"
+              f"<h3>Top 5 losers</h3><table><tr><th>Stock</th><th>Sector</th><th>{lab}</th></tr>{mk(top.tail(5).iloc[::-1])}</table>")
+    style = ("<style>.pos{color:#4ade80}.neg{color:#f87171}details{margin:8px 0;border:1px solid #374151;border-radius:8px;"
+             "padding:8px 12px;background:#111827}summary{cursor:pointer;font-size:16px;padding:4px 0}</style>")
+    return style + head + chart + "<h2>Stocks in each sector (tap to open)</h2>" + blocks + movers + \
+        "<p><i>Educational use only. Not investment advice.</i></p>"
+
+
 # ----------------------------------------------------------- page + controls
 SYMS = [("Nifty 50", "^NSEI"), ("Bank Nifty", "^NSEBANK"), ("Reliance", "RELIANCE.NS"),
         ("TCS", "TCS.NS"), ("HDFC Bank", "HDFCBANK.NS"), ("Infosys", "INFY.NS"), ("SBI", "SBIN.NS")]
@@ -726,7 +832,7 @@ CHART_JS = r"""
 (function(){
  var gd=document.getElementById('chart');
  if(!gd||!window.Plotly){return;}
- var INIT=__INIT__, MAXX='__MAXX__', busy=false;
+ var INIT=__INIT__, MAXX='__MAXX__', KEY='view:'+__KEY__, busy=false, restored=false;
  function key(s){return String(s).replace('T',' ').slice(0,19);}
  function ms(s){return Date.parse(key(s).replace(' ','T'));}
  function f2(n){return (n<10?'0':'')+n;}
@@ -738,7 +844,7 @@ CHART_JS = r"""
   if(!t||!t.x||!t.x.length){return null;}
   var n=t.x.length,a=ms(t.x[0]),b=ms(t.x[n-1]);
   var step=n>1?Math.max(ms(t.x[n-1])-ms(t.x[n-2]),60000):60000;
-  return {min:a,max:ms(MAXX),step:step};}
+  return {min:a,max:ms(MAXX),last:b,step:step};}
  function fit(){
   if(!gd._fullLayout){return;}
   var r=gd._fullLayout.xaxis.range,lo=key(r[0]),hi=key(r[1]),box={};
@@ -771,12 +877,23 @@ CHART_JS = r"""
  window.panBy=function(d){var r=xr(),B=bounds();if(!B){return;}
   var s=(r[1]-r[0])*d,a=r[0]+s,b=r[1]+s;
   if(b>B.max){a-=b-B.max;b=B.max;}if(a<B.min){b+=B.min-a;a=B.min;}setX(a,b);};
- window.resetX=function(){setX(ms(INIT[0]),ms(INIT[1]));};
+ function save(){try{var r=xr(),B=bounds();if(!B){return;}
+   localStorage.setItem(KEY,JSON.stringify({span:r[1]-r[0],off:r[1]-B.last,t:Date.now()}));}catch(e){}}
+ function restore(){try{var s=JSON.parse(localStorage.getItem(KEY)||'null'),B=bounds();
+   if(!s||!B||Date.now()-s.t>6*3600*1000){return false;}
+   var right=B.last+s.off,left=right-s.span;if(!isFinite(left)||!isFinite(right)||left>=right){return false;}
+   setX(left,right);return true;}catch(e){return false;}}
+ window.resetX=function(){try{localStorage.removeItem(KEY);}catch(e){}setX(ms(INIT[0]),ms(INIT[1]));};
  window.allX=function(){var B=bounds();if(B){setX(B.min,ms(INIT[1]));}};
  gd.on&&gd.on('plotly_relayout',function(e){
   if(busy||!e){return;}
-  for(var k in e){if(k.indexOf('xaxis')===0){fit();return;}}});
- var tries=0;(function again(){if(gd._fullLayout){fit();}if(++tries<6){setTimeout(again,500);}})();
+  for(var k in e){if(k.indexOf('xaxis')===0){
+   var r=xr(),B=bounds();
+   if(B&&(r[0]>B.max||r[1]<B.min)){window.resetX();return;}
+   save();fit();return;}}});
+ var tries=0;(function again(){
+  if(gd._fullLayout){if(!restored){restored=true;if(restore()){return;}}fit();}
+  if(++tries<6){setTimeout(again,500);}})();
 })();
 """
 
@@ -805,7 +922,8 @@ def controls(p):
     ci = chips([(i, i) for i in INTERVALS], p["interval"], "interval")
     cp = chips(PERIODS[p["interval"]], p["period"], "period")
     cs = chips([(sy, nm) for nm, sy in SYMS], p["symbol"], "symbol")
-    return f"""<div class="chips"><b>Candle</b>{ci}</div>
+    return f"""<div class="chips"><a href="/sectors" onclick="return nav(this)">Sector analysis</a></div>
+<div class="chips"><b>Candle</b>{ci}</div>
 <div class="chips"><b>Period</b>{cp}</div>
 <div class="chips"><b>Stock</b>{cs}</div>
 <form method="get" action="/" onsubmit="return goForm(this)">
@@ -874,7 +992,7 @@ def build_parts(p, swing_n=5):
                  '<button type="button" onclick="panBy(0.4)">Newer ▶</button>'
                  '<button type="button" onclick="resetX()">Reset</button>'
                  '<button type="button" onclick="allX()">All data</button></div>')
-        chart += "<script>" + CHART_JS.replace("__INIT__", json.dumps(init)).replace("__MAXX__", maxx) + "</script>"
+        chart += "<script>" + CHART_JS.replace("__INIT__", json.dumps(init)).replace("__MAXX__", maxx).replace("__KEY__", json.dumps(f"{p['symbol']}|{p['interval']}|{p['period']}|{p['bars']}")) + "</script>"
 
     plan_rows = [["Entry (last close)", fmt(plan["entry"])], ["Stop-loss", fmt(plan["sl"])],
                  ["Target 1 (1.5R)", fmt(plan["t1"])], ["Target 2 (2.5R)", fmt(plan["t2"])],
@@ -899,7 +1017,7 @@ def build_parts(p, swing_n=5):
     except Exception as e:
         forecast_html = f"<h2>Forecast</h2><div>Could not compute the forecast: {_html.escape(str(e))}</div>"
     top = f"""<div class="big"><b>{_html.escape(p['symbol'])}</b> {price:,.2f} ({chg:+.2f}%) | RSI {r.RSI:.0f} | Bias {bias:+d} ({bias_txt})</div>
-<div>Last bar: {df.index[-1]} | {p['interval']} candles, {p['period']} ({len(df)} bars loaded) | Yahoo data may be ~15 min delayed | Generated {time.strftime('%H:%M:%S')}</div>"""
+<div>Last bar: {df.index[-1]} | {p['interval']} candles, {p['period']} ({len(df)} bars loaded) | Yahoo data may be ~15 min delayed | Generated {time.strftime('%H:%M:%S')} | {VERSION}</div>"""
     rest = f"""<h2>Swing plan: {plan['side']}</h2>{table(plan_rows, ['Level', 'Price'])}
 <div>Risk per share {fmt(plan['risk'])}. At {p['risk']}% risk on Rs {p['capital']:,}: <b>{qty} shares</b>.</div>
 <h2>Reversal scores (heuristic, not a calibrated probability)</h2>
@@ -961,6 +1079,17 @@ def make_handler():
             u = urlparse(self.path)
             if u.path == "/ping":
                 return self._send(200, b"ok", "text/plain")
+            if u.path == "/sectors":
+                q = parse_qs(u.query)
+                key = (q.get("period") or ["d1"])[0]
+                key = key if key in PERIOD_LABEL else "d1"
+                chips = "".join(f'<a class="{"on" if k == key else ""}" href="/sectors?period={k}" onclick="return nav(this)">{v}</a>'
+                                for k, v in PERIOD_LABEL.items())
+                data = sector_data_cached()
+                inner = (sector_html(*data, key) if data else "<p>Could not load sector data. Try again in a minute.</p>")
+                p = parse_params({})
+                body = (f'<div class="chips"><a href="/" onclick="return nav(this)">Back to stock analysis</a> {chips}</div>' + inner)
+                return self._send(200, page(body, p).encode("utf-8"))
             if u.path not in ("/", "/index.html", "/report.html"):
                 return self._send(404, b"not found", "text/plain")
             p = parse_params(parse_qs(u.query))
